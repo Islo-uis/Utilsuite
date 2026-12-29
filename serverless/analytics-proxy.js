@@ -1,17 +1,30 @@
+/*
+ * Cloudflare Worker: GitHub-gated proxy for the GoatCounter API (used by analytics.html).
+ *
+ * Required environment variables / secrets:
+ *   ALLOWED_ORIGIN    Your site's origin, e.g. https://islo-uis.github.io (no wildcard)
+ *   GH_CLIENT_ID      GitHub OAuth app client ID (callback URL: https://<worker>/callback)
+ *   GH_CLIENT_SECRET  GitHub OAuth app client secret (also used to sign session tokens)
+ *   GH_OWNER          The only GitHub login allowed to view stats
+ *   GOATCOUNTER_CODE  Your GoatCounter site code (the "xxx" in xxx.goatcounter.com)
+ *   GOATCOUNTER_KEY   GoatCounter API key with read access
+ */
 const GH_OAUTH = 'https://github.com/login/oauth';
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const cors = {
-      'Access-Control-Allow-Origin': env.ALLOWED_ORIGIN || '*',
+      'Access-Control-Allow-Origin': env.ALLOWED_ORIGIN || 'null',
       'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
       'Access-Control-Allow-Headers': 'Authorization, Content-Type',
     };
     if (request.method === 'OPTIONS') return new Response(null, { headers: cors });
 
     if (url.pathname === '/auth') {
-      const returnTo = url.searchParams.get('return') || env.ALLOWED_ORIGIN;
+      // Only ever send the token back to our own site, never to a caller-chosen URL.
+      const returnTo = safeReturn(url.searchParams.get('return'), env);
+      if (!returnTo) return new Response('Invalid return URL', { status: 400 });
       const state = btoa(JSON.stringify({ r: returnTo, n: crypto.randomUUID() }));
       return Response.redirect(GH_OAUTH + '/authorize?client_id=' + env.GH_CLIENT_ID + '&scope=read:user&state=' + encodeURIComponent(state), 302);
     }
@@ -20,7 +33,10 @@ export default {
       const code = url.searchParams.get('code');
       const state = url.searchParams.get('state');
       if (!code || !state) return new Response('Bad request', { status: 400 });
-      const parsed = JSON.parse(atob(state));
+      let parsed;
+      try { parsed = JSON.parse(atob(state)); } catch { return new Response('Bad state', { status: 400 }); }
+      const returnTo = safeReturn(parsed.r, env);
+      if (!returnTo) return new Response('Invalid return URL', { status: 400 });
       const tokenRes = await fetch(GH_OAUTH + '/access_token', {
         method: 'POST',
         headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
@@ -34,7 +50,8 @@ export default {
       const exp = Date.now() + 4 * 60 * 60 * 1000;
       const payload = user.login + '.' + exp;
       const sig = await hmac(env.GH_CLIENT_SECRET, payload);
-      return Response.redirect(parsed.r + '?token=' + payload + '.' + sig, 302);
+      // Token goes in the fragment so it isn't sent to servers or written to access logs.
+      return Response.redirect(returnTo + '#token=' + encodeURIComponent(payload + '.' + sig), 302);
     }
 
     if (url.pathname === '/stats') {
@@ -57,6 +74,24 @@ export default {
   },
 };
 
+function safeReturn(candidate, env) {
+  if (!env.ALLOWED_ORIGIN || env.ALLOWED_ORIGIN === '*') return null; // must be configured explicitly
+  try {
+    const u = new URL(candidate || env.ALLOWED_ORIGIN);
+    if (u.origin !== new URL(env.ALLOWED_ORIGIN).origin) return null;
+    u.hash = '';
+    u.search = '';
+    return u.toString();
+  } catch { return null; }
+}
+
+function timingSafeEqual(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
 async function hmac(secret, msg) {
   const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(msg));
@@ -68,7 +103,7 @@ async function verifyToken(token, env) {
   const payload = token.slice(0, idx), sig = token.slice(idx + 1);
   const exp = +payload.split('.').pop();
   if (!exp || exp < Date.now()) return false;
-  return sig === await hmac(env.GH_CLIENT_SECRET, payload);
+  return timingSafeEqual(sig, await hmac(env.GH_CLIENT_SECRET, payload));
 }
 function safeJson(res) { return res.ok ? res.json().catch(() => ({})) : Promise.resolve({}); }
 function isoToday() { return new Date().toISOString().slice(0, 10); }

@@ -63,10 +63,14 @@ const TOKEN_KEY = 'gsuite_dash_token';
 })();
 
 function signIn() {
+  if (PROXY_URL.includes('your-worker')) {
+    toast('Analytics proxy not configured. Set PROXY_URL in analytics.html (see README).', 'error');
+    return;
+  }
   location.href = PROXY_URL + '/auth?return=' + encodeURIComponent(location.href.split('#')[0]);
 }
 function getTokenFromUrl() {
-  const p = new URLSearchParams(location.search);
+  const p = new URLSearchParams(location.hash.slice(1));
   const t = p.get('token');
   if (t) { sessionStorage.setItem(TOKEN_KEY, t); history.replaceState({}, '', location.pathname); return t; }
   return sessionStorage.getItem(TOKEN_KEY);

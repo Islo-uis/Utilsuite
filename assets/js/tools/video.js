@@ -4,23 +4,29 @@ import { $, icon, toast, download, makeDropZone, fmtBytes } from '../utils.js';
 /* ---------- FFmpeg loader (lazy) ---------- */
 let _ffmpeg = null, _util = null;
 let _ffmpegHandlersBound = false;
+let _busy = false;
+const _log = [];
 
 async function loadFFmpeg(onProgress) {
   if (!_ffmpeg) {
     const [{ FFmpeg }, util] = await Promise.all([
-      import('https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/+esm'),
+      // Self-hosted: FFmpeg spawns a Worker from its own URL, which must be same-origin.
+      import('../../vendor/ffmpeg/index.js'),
       import('https://cdn.jsdelivr.net/npm/@ffmpeg/util@0.12.1/+esm'),
     ]);
-    _ffmpeg = new FFmpeg();
-    _util = util;
-    const base = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd';
-    await _ffmpeg.load({
+    const ff = new FFmpeg();
+    const base = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/esm';
+    await ff.load({
       coreURL: await util.toBlobURL(base + '/ffmpeg-core.js', 'text/javascript'),
       wasmURL: await util.toBlobURL(base + '/ffmpeg-core.wasm', 'application/wasm'),
     });
+    // Only cache once fully loaded, so a failed download can be retried.
+    _ffmpeg = ff;
+    _util = util;
   }
   if (onProgress && !_ffmpegHandlersBound) {
     _ffmpeg.on('progress', ({ progress }) => window.__vt_onProgress && window.__vt_onProgress(progress));
+    _ffmpeg.on('log', ({ message }) => { _log.push(message); if (_log.length > 200) _log.shift(); });
     _ffmpegHandlersBound = true;
   }
   return { ffmpeg: _ffmpeg, util: _util };
@@ -28,6 +34,11 @@ async function loadFFmpeg(onProgress) {
 
 /* ---------- Shared runner ---------- */
 async function runConvert({ root, toolId, file, args, outputName, outputExt, mime }) {
+  if (_busy) {
+    toast('A video is already being processed. Wait for it to finish.', 'error');
+    return;
+  }
+  _busy = true;
   const bar = root.querySelector('#vtBar');
   const pct = root.querySelector('#vtPct');
   const status = root.querySelector('#vtStatus');
@@ -54,9 +65,11 @@ async function runConvert({ root, toolId, file, args, outputName, outputExt, mim
 
   let inputMountDir = null;
   let inputFileName = null;
+  let outName = null;
+  let ffmpeg = null;
 
   try {
-    const { ffmpeg, util } = await loadFFmpeg(true);
+    ({ ffmpeg } = await loadFFmpeg(true));
 
     // ---- Mount the file via WORKERFS (no memory copy) ----
     inputMountDir = '/input';
@@ -70,9 +83,17 @@ async function runConvert({ root, toolId, file, args, outputName, outputExt, mim
     status.textContent = 'Encoding (this can take a while)…';
 
     // Output still goes to MEMFS — but we stream it out in chunks below
-    const outName = 'output.' + outputExt;
+    outName = 'output.' + outputExt;
     const fullArgs = args(inputPath, outName);
-    await ffmpeg.exec(fullArgs);
+    _log.length = 0;
+    const code = await ffmpeg.exec(fullArgs);
+    if (code !== 0) {
+      const tail = _log.slice(-6).join('\n');
+      if (/does not contain any stream|matches no streams|Output file .* does not contain/i.test(tail)) {
+        throw new Error('This video has no audio track to extract.');
+      }
+      throw new Error('FFmpeg exited with code ' + code + (tail ? ':\n' + tail : ''));
+    }
 
     status.textContent = 'Reading output…';
 
@@ -89,7 +110,7 @@ async function runConvert({ root, toolId, file, args, outputName, outputExt, mim
     clearInterval(heartbeat);
     bar.style.width = '100%';
     pct.textContent = '100%';
-    status.textContent = 'Done — ' + (blob.size / 1048576).toFixed(1) + ' MB';
+    status.textContent = 'Done: ' + fmtBytes(blob.size) + ' (was ' + fmtBytes(file.size) + ')';
     dl.classList.remove('hidden');
     dl.disabled = false;
     dl.onclick = () => {
@@ -99,27 +120,31 @@ async function runConvert({ root, toolId, file, args, outputName, outputExt, mim
 
     analytics.trackToolComplete(toolId);
     toast('Ready', 'success');
-
-    // Cleanup
-    await ffmpeg.deleteFile(outName).catch(() => {});
   } catch (e) {
     clearInterval(heartbeat);
     console.error(e);
     analytics.trackError(toolId, e);
-    status.textContent = 'Failed';
+    // A crashed WASM instance can't be reused: drop it so the next run starts fresh.
+    if (_ffmpeg) { try { _ffmpeg.terminate(); } catch {} }
+    _ffmpeg = null; _ffmpegHandlersBound = false; ffmpeg = null;
     const msg = String((e && e.message) || e);
+    status.textContent = 'Failed: ' + msg.split('\n')[0];
     if (msg.toLowerCase().includes('memory') || msg.toLowerCase().includes('abort')) {
       toast('Out of memory. Try a smaller file or close other tabs.', 'error', 8000);
+    } else if (!_ffmpeg) {
+      toast('Could not download FFmpeg. Check your connection and try again.', 'error', 8000);
     } else {
-      toast('Conversion failed — see console', 'error', 6000);
+      toast(msg.split('\n')[0], 'error', 8000);
     }
   } finally {
     clearInterval(heartbeat);
-    if (inputMountDir) {
+    if (ffmpeg && inputMountDir) {
       try { await ffmpeg.unmount(inputMountDir); } catch {}
       try { await ffmpeg.deleteDir(inputMountDir); } catch {}
     }
+    if (ffmpeg && outName) { try { await ffmpeg.deleteFile(outName); } catch {} }
     window.__vt_onProgress = null;
+    _busy = false;
   }
 }
 
@@ -155,7 +180,8 @@ function renderMp4ToWebm(root, toolId) {
     root.querySelector('#vtWorkspace').classList.remove('hidden');
     runConvert({
       root, toolId, file,
-      args: (i, o) => ['-i', i, '-c:v', 'libvpx-vp9', '-crf', '32', '-b:v', '0', '-c:a', 'libopus', '-b:a', '96k', o],
+      // VP8 + Vorbis: the VP9 and Opus encoders crash in the single-threaded WASM build.
+      args: (i, o) => ['-i', i, '-c:v', 'libvpx', '-crf', '10', '-b:v', '1M', '-c:a', 'libvorbis', o],
       outputExt: 'webm',
       mime: 'video/webm',
       outputName: (n) => n.replace(/\.[^.]+$/, '') + '.webm',
@@ -186,11 +212,11 @@ function renderWebmToMp4(root, toolId) {
 function renderVideoCompress(root, toolId) {
   buildShell(root, {
     title: 'Drop a video to compress',
-    hint: 'Reduces bitrate — output is WebM',
+    hint: 'Re-encodes with H.264. Output is MP4',
     accept: 'video/*',
     extraHTML: `<div class="field-group">
       <div class="field"><label>Quality</label>
-        <select id="vcQ"><option value="28">High quality</option><option value="32" selected>Balanced</option><option value="38">Small file</option></select>
+        <select id="vcQ"><option value="23">High quality</option><option value="28" selected>Balanced</option><option value="33">Small file</option></select>
       </div>
     </div>`,
   });
@@ -198,10 +224,11 @@ function renderVideoCompress(root, toolId) {
     root.querySelector('#vtWorkspace').classList.remove('hidden');
     runConvert({
       root, toolId, file,
-      args: (i, o) => ['-i', i, '-c:v', 'libvpx-vp9', '-crf', root.querySelector('#vcQ').value, '-b:v', '0', '-c:a', 'libopus', o],
-      outputExt: 'webm',
-      mime: 'video/webm',
-      outputName: (n) => n.replace(/\.[^.]+$/, '') + '_compressed.webm',
+      args: (i, o) => ['-i', i, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', root.querySelector('#vcQ').value,
+        '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', o],
+      outputExt: 'mp4',
+      mime: 'video/mp4',
+      outputName: (n) => n.replace(/\.[^.]+$/, '') + '_compressed.mp4',
     });
   };
 }
@@ -292,7 +319,7 @@ function renderVideoResize(root, toolId) {
     root.querySelector('#vtWorkspace').classList.remove('hidden');
     runConvert({
       root, toolId, file,
-      args: (i, o) => ['-i', i, '-vf', `scale=${root.querySelector('#vrW').value}:-2`, '-c:v', 'libx264', '-preset', 'ultrafast', '-c:a', 'copy', o],
+      args: (i, o) => ['-i', i, '-vf', `scale=${root.querySelector('#vrW').value}:-2`, '-c:v', 'libx264', '-preset', 'ultrafast', '-c:a', 'aac', o],
       outputExt: 'mp4',
       mime: 'video/mp4',
       outputName: (n) => n.replace(/\.[^.]+$/, '') + '_resized.mp4',
@@ -314,7 +341,7 @@ function renderChangeFps(root, toolId) {
     root.querySelector('#vtWorkspace').classList.remove('hidden');
     runConvert({
       root, toolId, file,
-      args: (i, o) => ['-i', i, '-r', root.querySelector('#vfFps').value, '-c:v', 'libx264', '-preset', 'ultrafast', '-c:a', 'copy', o],
+      args: (i, o) => ['-i', i, '-r', root.querySelector('#vfFps').value, '-c:v', 'libx264', '-preset', 'ultrafast', '-c:a', 'aac', o],
       outputExt: 'mp4',
       mime: 'video/mp4',
       outputName: (n) => n.replace(/\.[^.]+$/, '') + '_fps.mp4',
@@ -351,6 +378,11 @@ function renderExtractFrames(root, toolId) {
       video.muted = true;
       video.preload = 'auto';
       await new Promise((r) => video.addEventListener('loadedmetadata', r, { once: true }));
+      // Recorded WebM files often report Infinity until you seek past the end.
+      if (!isFinite(video.duration)) {
+        await seekTo(video, 1e9);
+        await seekTo(video, 0);
+      }
       root.querySelector('#efWorkspace').classList.remove('hidden');
       analytics.trackToolStart(toolId);
     },

@@ -1,5 +1,5 @@
 import { analytics } from '../analytics.js';
-import { icon, toast, loadImage, makeDropZone } from '../utils.js';
+import { icon, toast, loadImage, makeDropZone, copyText } from '../utils.js';
 
 /* ============================================================
    Color Picker (from image)
@@ -60,21 +60,27 @@ function renderColorPicker(root, toolId) {
   });
 
   root.querySelectorAll('[data-copy]').forEach((b) => b.addEventListener('click', () => {
-    navigator.clipboard.writeText(root.querySelector('#' + b.dataset.copy).textContent);
-    toast('Copied');
+    copyText(root.querySelector('#' + b.dataset.copy).textContent, 'Copied');
   }));
 
   function renderHistory() {
     root.querySelector('#cpHistory').innerHTML = history.map((h) => `
       <button class="cp-chip" data-color="${h}" style="background:${h}" title="${h}"></button>`).join('');
     root.querySelectorAll('.cp-chip').forEach((c) => c.addEventListener('click', () => {
-      navigator.clipboard.writeText(c.dataset.color);
-      toast('Copied ' + c.dataset.color);
+      copyText(c.dataset.color, 'Copied ' + c.dataset.color);
     }));
   }
 }
 
-function rgbToHsl(r, g, b) {
+// Accepts #rgb, #rrggbb (with or without #). Returns {r,g,b} or null.
+export function parseHex(hex) {
+  let h = String(hex).trim().replace(/^#/, '');
+  if (/^[a-f\d]{3}$/i.test(h)) h = h.split('').map((c) => c + c).join('');
+  const m = /^([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(h);
+  return m ? { r: parseInt(m[1], 16), g: parseInt(m[2], 16), b: parseInt(m[3], 16) } : null;
+}
+
+export function rgbToHsl(r, g, b) {
   r /= 255; g /= 255; b /= 255;
   const max = Math.max(r, g, b), min = Math.min(r, g, b);
   const l = (max + min) / 2;
@@ -115,41 +121,38 @@ function renderColorConverter(root, toolId) {
   const picker = root.querySelector('#ccPicker');
   const bar = root.querySelector('#ccBar');
 
-  const fromHex = (hex) => {
-    const m = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex.replace('#', ''));
-    if (!m) return null;
-    return { r: parseInt(m[1], 16), g: parseInt(m[2], 16), b: parseInt(m[3], 16) };
-  };
-  const toHex = (r, g, b) => '#' + [r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('');
+  const fromHex = parseHex;
+  const toHex = (r, g, b) => '#' + [r, g, b].map((v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('');
   const toHslString = (r, g, b) => {
     const h = rgbToHsl(r, g, b);
     return `${h.h}, ${h.s}%, ${h.l}%`;
   };
 
-  const apply = (hex) => {
+  // Update every field except the one being typed in, so the caret doesn't jump.
+  const apply = (hex, from) => {
     const c = fromHex(hex);
     if (!c) return;
-    hexEl.value = hex.toUpperCase();
-    rgbEl.value = `${c.r}, ${c.g}, ${c.b}`;
-    hslEl.value = toHslString(c.r, c.g, c.b);
+    hex = toHex(c.r, c.g, c.b);
+    if (from !== hexEl) hexEl.value = hex.toUpperCase();
+    if (from !== rgbEl) rgbEl.value = `${c.r}, ${c.g}, ${c.b}`;
+    if (from !== hslEl) hslEl.value = toHslString(c.r, c.g, c.b);
     picker.value = hex;
     bar.style.background = hex;
-    analytics.trackToolComplete(toolId);
   };
 
   hexEl.addEventListener('input', () => {
     const c = fromHex(hexEl.value);
-    if (c) apply(toHex(c.r, c.g, c.b));
+    if (c) apply(toHex(c.r, c.g, c.b), hexEl);
   });
   rgbEl.addEventListener('input', () => {
-    const m = rgbEl.value.split(',').map((s) => parseInt(s.trim(), 10));
-    if (m.length === 3 && m.every((n) => !isNaN(n))) apply(toHex(...m));
+    const m = (rgbEl.value.match(/-?\d+(\.\d+)?/g) || []).map(Number);
+    if (m.length === 3 && m.every((n) => n >= 0 && n <= 255)) apply(toHex(...m), rgbEl);
   });
   hslEl.addEventListener('input', () => {
-    const m = /(\d+)\s*,\s*(\d+)%?\s*,\s*(\d+)%?/.exec(hslEl.value);
-    if (m) {
-      const rgb = hslToRgb(+m[1], +m[2], +m[3]);
-      apply(toHex(rgb.r, rgb.g, rgb.b));
+    const m = /(\d+(?:\.\d+)?)\s*(?:deg)?[\s,]+(\d+(?:\.\d+)?)%?[\s,]+(\d+(?:\.\d+)?)%?/.exec(hslEl.value);
+    if (m && +m[2] <= 100 && +m[3] <= 100) {
+      const rgb = hslToRgb(+m[1] % 360, +m[2], +m[3]);
+      apply(toHex(rgb.r, rgb.g, rgb.b), hslEl);
     }
   });
   picker.addEventListener('input', () => apply(picker.value));
@@ -161,7 +164,7 @@ function renderColorConverter(root, toolId) {
   apply('#3b82f6');
 }
 
-function hslToRgb(h, s, l) {
+export function hslToRgb(h, s, l) {
   s /= 100; l /= 100;
   const k = (n) => (n + h / 30) % 12;
   const a = s * Math.min(l, 1 - l);
@@ -197,9 +200,8 @@ function renderPaletteGenerator(root, toolId) {
 
   const clamp = (n, a, b) => Math.min(b, Math.max(a, n));
   const hexToHsl = (hex) => {
-    const m = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex.replace('#', ''));
-    if (!m) return { h: 0, s: 0, l: 0 };
-    return rgbToHsl(parseInt(m[1], 16), parseInt(m[2], 16), parseInt(m[3], 16));
+    const c = parseHex(hex);
+    return c ? rgbToHsl(c.r, c.g, c.b) : { h: 0, s: 0, l: 0 };
   };
   const hslToHex = (h, s, l) => {
     const { r, g, b } = hslToRgb(h, s, l);
@@ -236,8 +238,7 @@ function renderPaletteGenerator(root, toolId) {
         <span>${c}</span>
       </button>`).join('');
     root.querySelectorAll('.pg-swatch').forEach((s) => s.addEventListener('click', () => {
-      navigator.clipboard.writeText(s.dataset.color);
-      toast('Copied ' + s.dataset.color);
+      copyText(s.dataset.color, 'Copied ' + s.dataset.color);
     }));
     analytics.trackToolComplete(toolId);
   };
@@ -247,8 +248,7 @@ function renderPaletteGenerator(root, toolId) {
   root.querySelector('#pgHarmony').addEventListener('change', gen);
   root.querySelector('#pgCopy').addEventListener('click', () => {
     const hexes = [...root.querySelectorAll('.pg-swatch')].map((s) => s.dataset.color).join('\n');
-    navigator.clipboard.writeText(hexes);
-    toast('Palette copied');
+    copyText(hexes, 'Palette copied');
     analytics.trackToolDownload(toolId);
   });
   gen();
@@ -261,9 +261,10 @@ function renderContrastChecker(root, toolId) {
   root.innerHTML = `
     <div class="panel">
       <div class="inv-grid">
-        <div class="field-row"><label>Foreground</label><input type="color" id="ctFg" value="#0f172a"/></div>
-        <div class="field-row"><label>Background</label><input type="color" id="ctBg" value="#ffffff"/></div>
+        <div class="field-row"><label>Foreground</label><div style="display:flex;gap:8px"><input type="color" id="ctFg" value="#0f172a" style="max-width:60px"/><input type="text" id="ctFgHex" value="#0F172A" aria-label="Foreground hex"/></div></div>
+        <div class="field-row"><label>Background</label><div style="display:flex;gap:8px"><input type="color" id="ctBg" value="#ffffff" style="max-width:60px"/><input type="text" id="ctBgHex" value="#FFFFFF" aria-label="Background hex"/></div></div>
       </div>
+      <div class="actions" style="margin-top:0"><button id="ctSwap" class="btn btn-outline btn-sm">Swap colors</button></div>
       <div class="ct-preview" id="ctPreview">
         <p style="font-size:32px;font-weight:800;margin:0">Large text sample</p>
         <p style="font-size:16px;margin:8px 0 0">Normal body text — check readability here.</p>
@@ -277,8 +278,8 @@ function renderContrastChecker(root, toolId) {
   const bg = root.querySelector('#ctBg');
 
   const hexToRgb = (h) => {
-    const m = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(h);
-    return { r: parseInt(m[1], 16) / 255, g: parseInt(m[2], 16) / 255, b: parseInt(m[3], 16) / 255 };
+    const c = parseHex(h);
+    return { r: c.r / 255, g: c.g / 255, b: c.b / 255 };
   };
   const lum = ({ r, g, b }) => {
     const c = [r, g, b].map((v) => v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4));
@@ -296,12 +297,24 @@ function renderContrastChecker(root, toolId) {
     root.querySelector('#ctResults').innerHTML = `
       <div class="ct-check ${passes(3) ? 'ok' : 'no'}"><span class="lvl">AA Large</span><span>${passes(3) ? 'Pass' : 'Fail'}</span></div>
       <div class="ct-check ${passes(4.5) ? 'ok' : 'no'}"><span class="lvl">AA Normal</span><span>${passes(4.5) ? 'Pass' : 'Fail'}</span></div>
+      <div class="ct-check ${passes(4.5) ? 'ok' : 'no'}"><span class="lvl">AAA Large</span><span>${passes(4.5) ? 'Pass' : 'Fail'}</span></div>
       <div class="ct-check ${passes(7) ? 'ok' : 'no'}"><span class="lvl">AAA Normal</span><span>${passes(7) ? 'Pass' : 'Fail'}</span></div>`;
-    analytics.trackToolComplete(toolId);
   };
 
-  fg.addEventListener('input', update);
-  bg.addEventListener('input', update);
+  const fgHex = root.querySelector('#ctFgHex');
+  const bgHex = root.querySelector('#ctBgHex');
+  const syncFromPicker = () => { fgHex.value = fg.value.toUpperCase(); bgHex.value = bg.value.toUpperCase(); update(); };
+  const syncFromText = (txt, pick) => () => {
+    const c = parseHex(txt.value);
+    if (!c) return;
+    pick.value = '#' + [c.r, c.g, c.b].map((v) => v.toString(16).padStart(2, '0')).join('');
+    update();
+  };
+  fg.addEventListener('input', syncFromPicker);
+  bg.addEventListener('input', syncFromPicker);
+  fgHex.addEventListener('input', syncFromText(fgHex, fg));
+  bgHex.addEventListener('input', syncFromText(bgHex, bg));
+  root.querySelector('#ctSwap').addEventListener('click', () => { [fg.value, bg.value] = [bg.value, fg.value]; syncFromPicker(); });
   update();
 }
 

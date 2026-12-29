@@ -1,7 +1,20 @@
 import { analytics } from '../analytics.js';
 import { $, icon, toast, download } from '../utils.js';
 
-const fmtMoney = (n, cur = 'USD') => new Intl.NumberFormat('en-US', { style: 'currency', currency: cur }).format(n);
+// Plain 2-decimal amounts in the visitor's locale (no assumed currency symbol).
+const fmtMoney = (n) => (isFinite(n)
+  ? new Intl.NumberFormat(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(n)
+  : '—');
+
+// Parse <input type="date"> values as LOCAL dates; new Date('YYYY-MM-DD') is UTC and shifts a day in the Americas.
+export const parseLocalDate = (v) => {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(v || '');
+  return m ? new Date(+m[1], +m[2] - 1, +m[3]) : new Date(NaN);
+};
+export const localISODate = (d = new Date()) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+// Whole calendar days between two local dates, immune to DST changes.
+export const dayDiff = (a, b) => Math.round((Date.UTC(b.getFullYear(), b.getMonth(), b.getDate()) - Date.UTC(a.getFullYear(), a.getMonth(), a.getDate())) / 86400000);
 
 /* ---------- Percentage Calculator ---------- */
 function renderPercentage(root, toolId) {
@@ -19,17 +32,25 @@ function renderPercentage(root, toolId) {
       <button class="btn btn-outline btn-sm" data-op="subPct">B − A%</button>
     </div>
   </div>`;
-  root.querySelectorAll('[data-op]').forEach((b) => b.addEventListener('click', () => {
-    const a = +root.querySelector('#pcA').value, b = +root.querySelector('#pcB').value;
+  let lastOp = null;
+  const fmt = (n) => n.toLocaleString(undefined, { maximumFractionDigits: 4 });
+  const run = (op) => {
+    lastOp = op;
+    // NB: don't name these `b`: that used to shadow the clicked button and broke every operation.
+    const A = +root.querySelector('#pcA').value, B = +root.querySelector('#pcB').value;
     let r, label;
-    if (b.dataset.op === 'pctOf') { r = (a / 100) * b; label = `${a}% of ${b}`; }
-    if (b.dataset.op === 'whatPct') { r = ((a / b) * 100).toFixed(2) + '%'; label = `${a} is what % of ${b}`; }
-    if (b.dataset.op === 'pctChange') { r = (((b - a) / a) * 100).toFixed(2) + '%'; label = `Change from ${a} to ${b}`; }
-    if (b.dataset.op === 'addPct') { r = b * (1 + a / 100); label = `${b} + ${a}%`; }
-    if (b.dataset.op === 'subPct') { r = b * (1 - a / 100); label = `${b} − ${a}%`; }
-    root.querySelector('#pcOut').innerHTML = `<div style="font-size:13px;opacity:0.7;font-weight:500">${label}</div>${typeof r === 'number' ? r.toLocaleString(undefined, { maximumFractionDigits: 4 }) : r}`;
+    if (op === 'pctOf') { r = fmt((A / 100) * B); label = `${A}% of ${B}`; }
+    if (op === 'whatPct') { r = B ? fmt((A / B) * 100) + '%' : 'Undefined (B is 0)'; label = `${A} is what % of ${B}`; }
+    if (op === 'pctChange') { r = A ? ((B - A) / Math.abs(A) * 100 > 0 ? '+' : '') + fmt(((B - A) / Math.abs(A)) * 100) + '%' : 'Undefined (A is 0)'; label = `Change from ${A} to ${B}`; }
+    if (op === 'addPct') { r = fmt(B * (1 + A / 100)); label = `${B} + ${A}%`; }
+    if (op === 'subPct') { r = fmt(B * (1 - A / 100)); label = `${B} − ${A}%`; }
+    root.querySelector('#pcOut').innerHTML = `<div style="font-size:13px;opacity:0.7;font-weight:500">${label}</div>${r}`;
+    root.querySelectorAll('[data-op]').forEach((btn) => btn.classList.toggle('btn-primary', btn.dataset.op === op));
     analytics.trackToolComplete(toolId);
-  }));
+  };
+  root.querySelectorAll('[data-op]').forEach((btn) => btn.addEventListener('click', () => run(btn.dataset.op)));
+  // Recalculate live once an operation is chosen.
+  ['#pcA', '#pcB'].forEach((sel) => root.querySelector(sel).addEventListener('input', () => lastOp && run(lastOp)));
 }
 
 /* ---------- Discount Calculator ---------- */
@@ -104,6 +125,11 @@ function renderLoan(root, toolId) {
     const P = +root.querySelector('#lnAmt').value;
     const r = +root.querySelector('#lnRate').value / 100 / 12;
     const n = Math.round(+root.querySelector('#lnYears').value * 12);
+    if (!(n > 0) || !(P > 0)) {
+      root.querySelector('#lnOut').innerHTML = '<p class="muted">Enter a loan amount and a term above 0.</p>';
+      root.querySelector('#lnTable').innerHTML = '';
+      return;
+    }
     const M = r ? P * r * Math.pow(1 + r, n) / (Math.pow(1 + r, n) - 1) : P / n;
     const total = M * n;
     const interest = total - P;
@@ -224,19 +250,19 @@ function renderAge(root, toolId) {
     </div>
     <div class="stat-list" id="agOut" style="margin-top:20px"></div>
   </div>`;
-  const today = new Date().toISOString().slice(0, 10);
   root.querySelector('#agDob').value = '2000-01-01';
-  root.querySelector('#agAsOf').value = today;
+  root.querySelector('#agAsOf').value = localISODate();
   const update = () => {
-    const dob = new Date(root.querySelector('#agDob').value);
-    const asOf = new Date(root.querySelector('#agAsOf').value);
-    if (isNaN(dob) || isNaN(asOf) || dob > asOf) return;
+    const dob = parseLocalDate(root.querySelector('#agDob').value);
+    const asOf = parseLocalDate(root.querySelector('#agAsOf').value);
+    if (isNaN(dob) || isNaN(asOf)) return;
+    if (dob > asOf) { root.querySelector('#agOut').innerHTML = '<p class="muted">The birth date is after the "age at" date.</p>'; return; }
     let years = asOf.getFullYear() - dob.getFullYear();
     let months = asOf.getMonth() - dob.getMonth();
     let days = asOf.getDate() - dob.getDate();
     if (days < 0) { months--; days += new Date(asOf.getFullYear(), asOf.getMonth(), 0).getDate(); }
     if (months < 0) { years--; months += 12; }
-    const totalDays = Math.floor((asOf - dob) / 86400000);
+    const totalDays = dayDiff(dob, asOf);
     root.querySelector('#agOut').innerHTML = [
       ['Age', `${years} years`], ['Months beyond years', months], ['Days beyond months', days],
       ['Total days', totalDays.toLocaleString()], ['Total weeks', Math.floor(totalDays / 7).toLocaleString()],
@@ -257,15 +283,14 @@ function renderDateDiff(root, toolId) {
     </div>
     <div class="stat-list" id="ddOut" style="margin-top:20px"></div>
   </div>`;
-  const today = new Date().toISOString().slice(0, 10);
-  const nextWeek = new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10);
-  root.querySelector('#ddA').value = today;
-  root.querySelector('#ddB').value = nextWeek;
+  const now = new Date();
+  root.querySelector('#ddA').value = localISODate(now);
+  root.querySelector('#ddB').value = localISODate(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 7));
   const update = () => {
-    const a = new Date(root.querySelector('#ddA').value);
-    const b = new Date(root.querySelector('#ddB').value);
+    const a = parseLocalDate(root.querySelector('#ddA').value);
+    const b = parseLocalDate(root.querySelector('#ddB').value);
     if (isNaN(a) || isNaN(b)) return;
-    const days = Math.round((b - a) / 86400000);
+    const days = dayDiff(a, b);
     const weeks = days / 7;
     const months = (b.getFullYear() - a.getFullYear()) * 12 + (b.getMonth() - a.getMonth());
     const years = days / 365.25;
@@ -279,7 +304,7 @@ function renderDateDiff(root, toolId) {
     })();
     root.querySelector('#ddOut').innerHTML = [
       ['Days', days.toLocaleString()],
-      ['Weekdays', weekdays.toLocaleString()],
+      ['Weekdays (incl. both ends)', weekdays.toLocaleString()],
       ['Weeks', weeks.toFixed(2)],
       ['Months (approx.)', months],
       ['Years (approx.)', years.toFixed(2)],
@@ -300,6 +325,8 @@ function renderTimeZone(root, toolId) {
     'Asia/Bangkok', 'Asia/Shanghai', 'Asia/Tokyo', 'Asia/Manila', 'Australia/Sydney',
     'Pacific/Auckland',
   ];
+  const mine = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  if (mine && !zones.includes(mine)) zones.unshift(mine);
   root.innerHTML = `<div class="panel">
     <div class="tool-row">
       <div class="field-row"><label>Date</label><input type="date" id="tzDate"/></div>
@@ -309,8 +336,8 @@ function renderTimeZone(root, toolId) {
     <div class="field-row" style="margin-top:20px"><label>Same moment in other timezones</label></div>
     <div class="card-panel" style="overflow-x:auto"><table class="data-table" id="tzOut"></table></div>
   </div>`;
-  root.querySelector('#tzDate').value = new Date().toISOString().slice(0, 10);
-  root.querySelector('#tzFrom').value = 'UTC';
+  root.querySelector('#tzDate').value = localISODate();
+  root.querySelector('#tzFrom').value = mine && zones.includes(mine) ? mine : 'UTC';
 
   const getOffset = (date, tz) => {
     const dtf = new Intl.DateTimeFormat('en-US', { timeZone: tz, hour12: false, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
@@ -323,6 +350,7 @@ function renderTimeZone(root, toolId) {
     const d = root.querySelector('#tzDate').value;
     const t = root.querySelector('#tzTime').value || '12:00';
     const from = root.querySelector('#tzFrom').value;
+    if (!d) return;
     const [y, mo, da] = d.split('-').map(Number);
     const [hh, mm] = t.split(':').map(Number);
     const utcGuess = new Date(Date.UTC(y, mo - 1, da, hh, mm));
@@ -330,112 +358,16 @@ function renderTimeZone(root, toolId) {
     const utcTime = new Date(utcGuess.getTime() - fromOffset * 60000);
     const rows = zones.map((z) => {
       const off = getOffset(utcTime, z);
-      const local = new Date(utcTime.getTime() + off * 60000);
-      const str = local.toLocaleString(undefined, { hour12: false, weekday: 'short', year: 'numeric', month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit' });
-      const diff = (off / 60).toFixed(1);
-      return `<tr><td>${z}</td><td>${str}</td><td class="num">${diff >= 0 ? '+' : ''}${diff}h</td></tr>`;
+      const str = utcTime.toLocaleString(undefined, { timeZone: z, hour12: false, weekday: 'short', year: 'numeric', month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+      const h = Math.trunc(Math.abs(off) / 60), m = Math.abs(off) % 60;
+      const diff = (off < 0 ? '−' : '+') + h + (m ? ':' + String(m).padStart(2, '0') : '');
+      return `<tr${z === mine ? ' style="font-weight:700"' : ''}><td>${z.replace(/_/g, ' ')}${z === mine ? ' (you)' : ''}</td><td>${str}</td><td class="num">UTC${diff}</td></tr>`;
     });
     root.querySelector('#tzOut').innerHTML = `<thead><tr><th>Timezone</th><th>Local time</th><th>Offset</th></tr></thead><tbody>${rows.join('')}</tbody>`;
     analytics.trackToolComplete(toolId);
   };
   ['#tzDate', '#tzTime', '#tzFrom'].forEach((s) => root.querySelector(s).addEventListener('input', update));
   update();
-}
-
-/* ---------- Invoice / Receipt Generator ---------- */
-function renderInvoice(root, toolId) {
-  root.innerHTML = `<div class="panel">
-    <div class="tool-row">
-      <div class="field-row"><label>Business name</label><input type="text" id="invFrom" value="Your Business"/></div>
-      <div class="field-row"><label>Client name</label><input type="text" id="invTo" value="Client Name"/></div>
-      <div class="field-row"><label>Invoice #</label><input type="text" id="invNo" value="INV-001"/></div>
-      <div class="field-row"><label>Date</label><input type="date" id="invDate"/></div>
-    </div>
-    <div class="field-row" style="margin-top:16px"><label>Line items</label></div>
-    <div id="invItems"></div>
-    <div class="actions">
-      <button id="invAdd" class="btn btn-outline btn-sm">+ Add line</button>
-      <button id="invPdf" class="btn btn-primary">${icon('download', 16)} Download PDF</button>
-    </div>
-    <div class="field-group" style="margin-top:12px">
-      <div class="field"><label>Tax %</label><input type="number" id="invTax" value="0" step="0.1"/></div>
-    </div>
-  </div>`;
-  root.querySelector('#invDate').value = new Date().toISOString().slice(0, 10);
-  const items = [{ desc: 'Service', qty: 1, price: 100 }];
-
-  const renderItems = () => {
-    root.querySelector('#invItems').innerHTML = items.map((it, i) => `
-      <div class="tool-row" style="grid-template-columns:2fr 1fr 1fr auto;align-items:end;margin-bottom:8px">
-        <input type="text" value="${String(it.desc).replace(/"/g, '&quot;')}" data-i="${i}" data-f="desc" placeholder="Description"/>
-        <input type="number" value="${it.qty}" data-i="${i}" data-f="qty" min="0" step="any"/>
-        <input type="number" value="${it.price}" data-i="${i}" data-f="price" min="0" step="0.01"/>
-        <button class="btn btn-outline btn-sm" data-del="${i}">${icon('x', 12)}</button>
-      </div>`).join('');
-    root.querySelectorAll('[data-f]').forEach((el) => el.addEventListener('input', (e) => {
-      const i = +e.target.dataset.i;
-      items[i][e.target.dataset.f] = e.target.dataset.f === 'desc' ? e.target.value : +e.target.value;
-    }));
-    root.querySelectorAll('[data-del]').forEach((b) => b.addEventListener('click', () => { items.splice(+b.dataset.del, 1); renderItems(); }));
-  };
-  renderItems();
-  root.querySelector('#invAdd').addEventListener('click', () => { items.push({ desc: '', qty: 1, price: 0 }); renderItems(); });
-
-  root.querySelector('#invPdf').addEventListener('click', async () => {
-    const { jsPDF } = await import('https://cdn.jsdelivr.net/npm/jspdf@2.5.1/+esm');
-    const doc = new jsPDF({ unit: 'pt', format: 'a4' });
-    const margin = 50, pw = doc.internal.pageSize.getWidth();
-    let y = margin;
-    doc.setFontSize(22); doc.setFont(undefined, 'bold');
-    doc.text('INVOICE', pw - margin, y, { align: 'right' });
-    doc.setFontSize(12); doc.setFont(undefined, 'normal');
-    y += 10;
-    doc.text(root.querySelector('#invFrom').value, margin, y + 12);
-    y += 30;
-    doc.setFontSize(10); doc.setTextColor(120);
-    doc.text('Bill to', margin, y); y += 14;
-    doc.setTextColor(0);
-    doc.text(root.querySelector('#invTo').value, margin, y); y += 24;
-    doc.setTextColor(120);
-    doc.text('Invoice #: ' + root.querySelector('#invNo').value, pw - margin, y, { align: 'right' });
-    doc.text('Date: ' + root.querySelector('#invDate').value, pw - margin, y + 14, { align: 'right' });
-    doc.setTextColor(0);
-    y += 40;
-    doc.setFont(undefined, 'bold');
-    doc.text('Description', margin, y);
-    doc.text('Qty', pw - margin - 180, y, { align: 'right' });
-    doc.text('Price', pw - margin - 100, y, { align: 'right' });
-    doc.text('Total', pw - margin, y, { align: 'right' });
-    doc.setFont(undefined, 'normal');
-    y += 8;
-    doc.line(margin, y, pw - margin, y); y += 16;
-    let subtotal = 0;
-    items.forEach((it) => {
-      const total = it.qty * it.price;
-      subtotal += total;
-      doc.text(String(it.desc).slice(0, 40), margin, y);
-      doc.text(String(it.qty), pw - margin - 180, y, { align: 'right' });
-      doc.text('$' + it.price.toFixed(2), pw - margin - 100, y, { align: 'right' });
-      doc.text('$' + total.toFixed(2), pw - margin, y, { align: 'right' });
-      y += 18;
-    });
-    y += 10;
-    doc.line(pw - margin - 220, y, pw - margin, y); y += 18;
-    const taxPct = +root.querySelector('#invTax').value || 0;
-    const tax = subtotal * taxPct / 100;
-    doc.text('Subtotal', pw - margin - 100, y, { align: 'right' });
-    doc.text('$' + subtotal.toFixed(2), pw - margin, y, { align: 'right' }); y += 18;
-    if (taxPct) {
-      doc.text(`Tax (${taxPct}%)`, pw - margin - 100, y, { align: 'right' });
-      doc.text('$' + tax.toFixed(2), pw - margin, y, { align: 'right' }); y += 18;
-    }
-    doc.setFont(undefined, 'bold'); doc.setFontSize(14);
-    doc.text('Total', pw - margin - 100, y, { align: 'right' });
-    doc.text('$' + (subtotal + tax).toFixed(2), pw - margin, y, { align: 'right' });
-    doc.save('invoice.pdf');
-    analytics.trackToolComplete(toolId); analytics.trackToolDownload(toolId);
-    toast('Invoice PDF saved', 'success');
-  });
 }
 
 export const CALC_TOOLS = {

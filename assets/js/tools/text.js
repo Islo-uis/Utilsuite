@@ -1,5 +1,5 @@
 import { analytics } from '../analytics.js';
-import { icon, toast, download, escapeHTML } from '../utils.js';
+import { icon, toast, download, escapeHTML, copyText } from '../utils.js';
 
 /* ============================================================
    Word / Character Count
@@ -23,8 +23,10 @@ function renderWordCount(root, toolId) {
       ['Words', words], ['Characters', chars], ['No spaces', charsNoSpaces],
       ['Sentences', sentences], ['Paragraphs', paragraphs], ['Read time', readingTime + ' min'],
     ].map(([l, v]) => `<div class="stat-item"><div class="label">${l}</div><div class="value">${v}</div></div>`).join('');
-    analytics.trackToolComplete(toolId);
+    clearTimeout(tracked);
+    if (words) tracked = setTimeout(() => analytics.trackToolComplete(toolId), 2000);
   };
+  let tracked = null;
   root.querySelector('#wcIn').addEventListener('input', update);
   update();
 }
@@ -66,8 +68,7 @@ function renderCaseConverter(root, toolId) {
   }));
 
   root.querySelector('#ccCopy').addEventListener('click', () => {
-    navigator.clipboard.writeText(root.querySelector('#ccIn').value);
-    toast('Copied');
+    copyText(root.querySelector('#ccIn').value, 'Copied');
   });
 }
 
@@ -110,8 +111,7 @@ function renderTextCleaner(root, toolId) {
   }));
 
   root.querySelector('#tcCopy').addEventListener('click', () => {
-    navigator.clipboard.writeText(root.querySelector('#tcIn').value);
-    toast('Copied');
+    copyText(root.querySelector('#tcIn').value, 'Copied');
   });
 }
 
@@ -151,8 +151,7 @@ function renderFindReplace(root, toolId) {
   });
 
   root.querySelector('#frCopy').addEventListener('click', () => {
-    navigator.clipboard.writeText(root.querySelector('#frIn').value);
-    toast('Copied');
+    copyText(root.querySelector('#frIn').value, 'Copied');
   });
 }
 
@@ -167,6 +166,7 @@ function renderTextToPdf(root, toolId) {
         <div class="field-row"><label>Font size (pt)</label><input type="number" id="tpSize" value="11" min="8" max="24"/></div>
         <div class="field-row"><label>Title (optional)</label><input type="text" id="tpTitle"/></div>
       </div>
+      <div class="format-note" style="margin-top:10px">Uses the built-in Helvetica font, which covers Latin characters. Emoji, CJK and other scripts may not render.</div>
       <div class="actions">
         <button id="tpGo" class="btn btn-primary">${icon('file', 16)} Generate PDF</button>
       </div>
@@ -191,13 +191,15 @@ function renderTextToPdf(root, toolId) {
       doc.setFontSize(size);
       doc.setFont(undefined, 'normal');
     }
+    doc.setFontSize(size);
+    doc.setFont(undefined, 'normal');
     const lines = doc.splitTextToSize(text, pw - margin * 2);
     lines.forEach((line) => {
       if (y > ph - margin) { doc.addPage(); y = margin; }
       doc.text(line, margin, y);
       y += size * 1.4;
     });
-    doc.save('text.pdf');
+    download(doc.output('blob'), (title || 'text').replace(/[^\w\- ]+/g, '').trim().slice(0, 60) + '.pdf');
     analytics.trackToolComplete(toolId);
     analytics.trackToolDownload(toolId);
     toast('PDF saved', 'success');
@@ -248,86 +250,121 @@ function renderJsonFormatter(root, toolId) {
     catch (e) { setStatus('✗ ' + e.message, false); }
   });
   root.querySelector('#jfCopy').addEventListener('click', () => {
-    navigator.clipboard.writeText(root.querySelector('#jfIn').value);
-    toast('Copied');
+    copyText(root.querySelector('#jfIn').value, 'Copied');
   });
 }
 
 /* ============================================================
    JSON ↔ CSV
    ============================================================ */
+
+// RFC 4180: quoted fields may contain commas, doubled quotes and line breaks.
+export function parseCsv(text, delim = ',') {
+  const rows = [];
+  let row = [], cur = '', q = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (q) {
+      if (ch === '"' && text[i + 1] === '"') { cur += '"'; i++; }
+      else if (ch === '"') q = false;
+      else cur += ch;
+    } else if (ch === '"' && cur === '') q = true;
+    else if (ch === delim) { row.push(cur); cur = ''; }
+    else if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && text[i + 1] === '\n') i++;
+      row.push(cur); rows.push(row); row = []; cur = '';
+    } else cur += ch;
+  }
+  if (q) throw new Error('Unclosed quote in CSV');
+  if (cur !== '' || row.length) { row.push(cur); rows.push(row); }
+  return rows.filter((r) => r.length > 1 || r[0] !== '');
+}
+
+function detectDelimiter(text) {
+  const first = text.split(/\r?\n/, 1)[0] || '';
+  const counts = [',', ';', '\t'].map((d) => [d, first.split(d).length]);
+  return counts.sort((a, b) => b[1] - a[1])[0][0];
+}
+
+export function jsonToCsv(arr) {
+  if (!Array.isArray(arr)) arr = [arr];
+  if (!arr.length) throw new Error('The JSON array is empty');
+  const keys = [...new Set(arr.flatMap((o) => (o && typeof o === 'object' ? Object.keys(o) : ['value'])))];
+  const cell = (v) => {
+    if (v == null) return '';
+    const s = typeof v === 'object' ? JSON.stringify(v) : String(v);
+    return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  };
+  return [keys.map(cell).join(','), ...arr.map((o) => keys.map((k) => cell(o && typeof o === 'object' ? o[k] : o)).join(','))].join('\n');
+}
+
+export function csvToJson(text, { typed = true } = {}) {
+  const rows = parseCsv(text.replace(/^\uFEFF/, ''), detectDelimiter(text));
+  if (!rows.length) throw new Error('No rows found');
+  const headers = rows[0].map((h, i) => h.trim() || 'column' + (i + 1));
+  const conv = (v) => {
+    if (!typed) return v;
+    if (/^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$/.test(v)) return Number(v);
+    if (v === 'true' || v === 'false') return v === 'true';
+    return v;
+  };
+  return rows.slice(1).map((r) => Object.fromEntries(headers.map((h, i) => [h, conv(r[i] ?? '')])));
+}
+
 function renderJsonCsv(root, toolId) {
+  let lastKind = null;
   root.innerHTML = `
     <div class="panel">
       <div class="field-row"><label>Input (JSON array of objects, or CSV)</label><textarea id="jcIn" placeholder='[{"name":"Alice","age":30}]' style="min-height:200px"></textarea></div>
       <div class="field-group">
         <button id="jcToCsv" class="btn btn-primary">JSON → CSV</button>
         <button id="jcToJson" class="btn btn-primary">CSV → JSON</button>
+        <label class="checkbox-row"><input type="checkbox" id="jcTyped" checked/> Detect numbers &amp; booleans</label>
         <button id="jcCopy" class="btn btn-outline">Copy result</button>
         <button id="jcDownload" class="btn btn-outline">Download</button>
       </div>
-      <div class="field-row"><label>Result</label><div class="result-box" id="jcOut"></div></div>
+      <div class="field-row"><label>Result <span id="jcInfo" class="muted"></span></label><div class="result-box" id="jcOut"></div></div>
     </div>`;
+  const out = root.querySelector('#jcOut');
+  const info = root.querySelector('#jcInfo');
 
   root.querySelector('#jcToCsv').addEventListener('click', () => {
     try {
-      const arr = JSON.parse(root.querySelector('#jcIn').value);
-      if (!Array.isArray(arr) || !arr.length) throw new Error('Expected non-empty array');
-      const keys = [...new Set(arr.flatMap(Object.keys))];
-      const esc = (v) => {
-        const s = v == null ? '' : String(v);
-        return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
-      };
-      const csv = [keys.join(','), ...arr.map((o) => keys.map((k) => esc(o[k])).join(','))].join('\n');
-      root.querySelector('#jcOut').textContent = csv;
+      const data = JSON.parse(root.querySelector('#jcIn').value);
+      out.textContent = jsonToCsv(data);
+      info.textContent = `· ${Array.isArray(data) ? data.length : 1} row(s)`;
+      lastKind = 'csv';
       analytics.trackToolComplete(toolId);
-    } catch (e) { toast(e.message, 'error'); }
+    } catch (e) { toast('Invalid JSON: ' + e.message, 'error', 5000); }
   });
 
   root.querySelector('#jcToJson').addEventListener('click', () => {
     try {
-      const lines = root.querySelector('#jcIn').value.split(/\r?\n/).filter(Boolean);
-      const parseRow = (line) => {
-        const out = []; let cur = '', q = false;
-        for (let i = 0; i < line.length; i++) {
-          const ch = line[i];
-          if (q) {
-            if (ch === '"' && line[i + 1] === '"') { cur += '"'; i++; }
-            else if (ch === '"') q = false;
-            else cur += ch;
-          } else {
-            if (ch === '"') q = true;
-            else if (ch === ',') { out.push(cur); cur = ''; }
-            else cur += ch;
-          }
-        }
-        out.push(cur); return out;
-      };
-      const headers = parseRow(lines[0]);
-      const json = lines.slice(1).map((l) => {
-        const r = parseRow(l);
-        return Object.fromEntries(headers.map((h, i) => [h, r[i] ?? '']));
-      });
-      root.querySelector('#jcOut').textContent = JSON.stringify(json, null, 2);
+      const json = csvToJson(root.querySelector('#jcIn').value, { typed: root.querySelector('#jcTyped').checked });
+      out.textContent = JSON.stringify(json, null, 2);
+      info.textContent = `· ${json.length} row(s)`;
+      lastKind = 'json';
       analytics.trackToolComplete(toolId);
-    } catch (e) { toast('CSV parse failed', 'error'); }
+    } catch (e) { toast('CSV parse failed: ' + e.message, 'error', 5000); }
   });
 
-  root.querySelector('#jcCopy').addEventListener('click', () => {
-    navigator.clipboard.writeText(root.querySelector('#jcOut').textContent);
-    toast('Copied');
-  });
+  root.querySelector('#jcCopy').addEventListener('click', () => copyText(out.textContent, 'Copied'));
   root.querySelector('#jcDownload').addEventListener('click', () => {
-    const t = root.querySelector('#jcOut').textContent;
-    if (!t) return;
-    download(new Blob([t], { type: 'text/plain' }), 'converted.txt');
+    const t = out.textContent;
+    if (!t) return toast('Convert something first', 'error');
+    const isCsv = lastKind === 'csv';
+    download(new Blob([t], { type: isCsv ? 'text/csv' : 'application/json' }), isCsv ? 'converted.csv' : 'converted.json');
     analytics.trackToolDownload(toolId);
   });
 }
 
 /* ============================================================
-   Markdown ↔ HTML
+   Markdown ↔ HTML (marked + DOMPurify + Turndown, lazy-loaded)
    ============================================================ */
+const loadMarked = () => import('https://cdn.jsdelivr.net/npm/marked@12.0.2/+esm').then((m) => m.marked);
+const loadPurify = () => import('https://cdn.jsdelivr.net/npm/dompurify@3.1.6/+esm').then((m) => m.default);
+const loadTurndown = () => import('https://cdn.jsdelivr.net/npm/turndown@7.2.0/+esm').then((m) => m.default);
+
 function renderMarkdownHtml(root, toolId) {
   root.innerHTML = `
     <div class="panel">
@@ -338,52 +375,33 @@ function renderMarkdownHtml(root, toolId) {
         <button id="mhCopy" class="btn btn-outline">Copy result</button>
       </div>
       <div class="field-row"><label>Result</label><div class="result-box" id="mhOut"></div></div>
-      <div class="field-row" style="margin-top:16px"><label>Rendered preview</label><div class="result-box" id="mhPreview" style="font-family:var(--font);background:var(--surface)"></div></div>
+      <div class="field-row" style="margin-top:16px"><label>Rendered preview</label><div class="result-box md-preview" id="mhPreview" style="font-family:var(--font);background:var(--surface);white-space:normal"></div></div>
     </div>`;
+  const out = root.querySelector('#mhOut');
+  const preview = root.querySelector('#mhPreview');
 
-  root.querySelector('#mhToHtml').addEventListener('click', () => {
-    const md = root.querySelector('#mhIn').value;
-    let html = md
-      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-      .replace(/^### (.*)$/gm, '<h3>$1</h3>')
-      .replace(/^## (.*)$/gm, '<h2>$1</h2>')
-      .replace(/^# (.*)$/gm, '<h1>$1</h1>')
-      .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-      .replace(/\*(.+?)\*/g, '<em>$1</em>')
-      .replace(/`(.+?)`/g, '<code>$1</code>')
-      .replace(/\[(.+?)\]\((.+?)\)/g, '<a href="$2">$1</a>')
-      .replace(/^\* (.+)$/gm, '<li>$1</li>')
-      .replace(/(<li>.*<\/li>)/s, '<ul>$1</ul>')
-      .replace(/\n\n/g, '</p><p>')
-      .replace(/^/, '<p>').replace(/$/, '</p>');
-    root.querySelector('#mhOut').textContent = html;
-    root.querySelector('#mhPreview').innerHTML = html;
-    analytics.trackToolComplete(toolId);
+  root.querySelector('#mhToHtml').addEventListener('click', async () => {
+    try {
+      const [marked, DOMPurify] = await Promise.all([loadMarked(), loadPurify()]);
+      const html = DOMPurify.sanitize(marked.parse(root.querySelector('#mhIn').value, { gfm: true, breaks: false }));
+      out.textContent = html;
+      preview.innerHTML = html;
+      analytics.trackToolComplete(toolId);
+    } catch (e) { console.error(e); toast('Could not load the Markdown converter. Check your connection.', 'error'); }
   });
 
-  root.querySelector('#mhToMd').addEventListener('click', () => {
-    let md = root.querySelector('#mhIn').value
-      .replace(/<h1>(.*?)<\/h1>/g, '# $1')
-      .replace(/<h2>(.*?)<\/h2>/g, '## $1')
-      .replace(/<h3>(.*?)<\/h3>/g, '### $1')
-      .replace(/<strong>(.*?)<\/strong>/g, '**$1**')
-      .replace(/<em>(.*?)<\/em>/g, '*$1*')
-      .replace(/<code>(.*?)<\/code>/g, '`$1`')
-      .replace(/<a href="(.*?)">(.*?)<\/a>/g, '[$2]($1)')
-      .replace(/<li>(.*?)<\/li>/g, '* $1')
-      .replace(/<\/?ul>/g, '')
-      .replace(/<\/?p>/g, '\n')
-      .replace(/<[^>]+>/g, '')
-      .replace(/\n{3,}/g, '\n\n')
-      .trim();
-    root.querySelector('#mhOut').textContent = md;
-    analytics.trackToolComplete(toolId);
+  root.querySelector('#mhToMd').addEventListener('click', async () => {
+    try {
+      const [TurndownService, DOMPurify] = await Promise.all([loadTurndown(), loadPurify()]);
+      const clean = DOMPurify.sanitize(root.querySelector('#mhIn').value);
+      const md = new TurndownService({ headingStyle: 'atx', bulletListMarker: '-', codeBlockStyle: 'fenced' }).turndown(clean);
+      out.textContent = md;
+      preview.innerHTML = clean;
+      analytics.trackToolComplete(toolId);
+    } catch (e) { console.error(e); toast('Could not load the HTML converter. Check your connection.', 'error'); }
   });
 
-  root.querySelector('#mhCopy').addEventListener('click', () => {
-    navigator.clipboard.writeText(root.querySelector('#mhOut').textContent);
-    toast('Copied');
-  });
+  root.querySelector('#mhCopy').addEventListener('click', () => copyText(out.textContent, 'Copied'));
 }
 
 /* ============================================================

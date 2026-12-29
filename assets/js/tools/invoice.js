@@ -1,5 +1,5 @@
 import { analytics } from '../analytics.js';
-import { $, icon, toast, download, escapeHTML, readAsDataURL } from '../utils.js';
+import { $, icon, toast, download, escapeHTML } from '../utils.js';
 
 const STORAGE_KEY = 'utility-suite:invoices';
 const CURRENCIES = ['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'JPY', 'PHP', 'INR', 'SGD', 'CHF', 'MXN', 'BRL', 'ZAR'];
@@ -11,7 +11,35 @@ function loadInvoices() {
   catch { return []; }
 }
 function saveInvoices(list) {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(list));
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(list));
+    return true;
+  } catch (e) {
+    console.error(e);
+    toast('Browser storage is full. Delete old invoices or use a smaller logo/signature.', 'error', 7000);
+    return false;
+  }
+}
+
+// Downscale an uploaded image and re-encode as PNG: keeps storage small and
+// lets jsPDF embed WebP/GIF/SVG logos it can't read directly.
+function normalizeImage(file, maxSide = 600) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      const w0 = img.naturalWidth || 300, h0 = img.naturalHeight || 150;
+      const s = Math.min(1, maxSide / Math.max(w0, h0));
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(w0 * s));
+      c.height = Math.max(1, Math.round(h0 * s));
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      resolve(c.toDataURL('image/png'));
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Unreadable image')); };
+    img.src = url;
+  });
 }
 function newId() {
   return 'inv_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
@@ -34,7 +62,10 @@ function fmtDate(iso) {
   if (isNaN(d)) return iso;
   return d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: '2-digit' });
 }
-function todayISO() { return new Date().toISOString().slice(0, 10); }
+function todayISO() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
 function addDaysISO(iso, n) {
   const d = new Date(iso + 'T00:00:00');
   d.setDate(d.getDate() + n);
@@ -436,7 +467,7 @@ export function renderInvoice(root, toolId) {
       if (!f) return;
       if (!f.type.startsWith('image/')) return toast('Select an image file', 'error');
       try {
-        current.business.logoDataUrl = await readAsDataURL(f);
+        current.business.logoDataUrl = await normalizeImage(f);
         // Re-render just the logo row + preview
         renderEditor(root.querySelector('#invPanel'));
       } catch { toast('Could not load logo', 'error'); }
@@ -461,7 +492,7 @@ export function renderInvoice(root, toolId) {
       const f = e.target.files[0];
       if (!f) return;
       try {
-        const dataUrl = await readAsDataURL(f);
+        const dataUrl = await normalizeImage(f);
         current.signature.dataUrl = dataUrl;
         const pad = root.querySelector('#invSigPad');
         const ctx = pad.getContext('2d');
@@ -485,18 +516,30 @@ export function renderInvoice(root, toolId) {
       renderEditor(root.querySelector('#invPanel'));
     });
     root.querySelector('#invSave').addEventListener('click', () => saveCurrent());
-    root.querySelector('#invPdf').addEventListener('click', () => {
-      generatePDF(current);
-      analytics.trackToolDownload(toolId);
+    root.querySelector('#invPdf').addEventListener('click', async () => {
+      const btn = root.querySelector('#invPdf');
+      btn.disabled = true;
+      try {
+        await generatePDF(current);
+        analytics.trackToolDownload(toolId);
+      } catch (e) {
+        console.error(e);
+        toast('Could not create the PDF: ' + (e.message || e), 'error', 6000);
+      }
+      btn.disabled = false;
     });
   }
 
   function saveCurrent() {
     const idx = invoices.findIndex((i) => i.id === current.id);
     current.updatedAt = Date.now();
+    const prev = idx >= 0 ? invoices[idx] : null;
     if (idx >= 0) invoices[idx] = current;
     else invoices.unshift(current);
-    saveInvoices(invoices);
+    if (!saveInvoices(invoices)) {
+      if (prev) invoices[idx] = prev; else invoices.shift();
+      return;
+    }
     renderStats();
     toast('Saved to history', 'success');
     analytics.trackToolComplete(toolId);
@@ -788,11 +831,11 @@ export function renderInvoice(root, toolId) {
     // Logo
     if (inv.business.logoDataUrl) {
       try {
-        const fmt = inv.business.logoDataUrl.includes('png') ? 'PNG' : 'JPEG';
+        const fmt = /^data:image\/png/.test(inv.business.logoDataUrl) ? 'PNG' : 'JPEG';
         const img = doc.getImageProperties(inv.business.logoDataUrl);
         const maxW = 110, maxH = 60;
         const r = Math.min(maxW / img.width, maxH / img.height);
-        doc.addImage(inv.business.logoDataUrl, fmt, M, y, img.width * r, img.height * r);
+        doc.addImage(inv.business.logoDataUrl, fmt, M, y, img.width * r, img.height * r, 'logo', 'FAST');
       } catch (e) { /* skip */ }
     }
     doc.setFont('helvetica', 'bold');
@@ -986,7 +1029,7 @@ export function renderInvoice(root, toolId) {
         const sigH = img.height * (sigW / img.width);
         const sx = pw - M - sigW;
         const sy = ph - M - 60 - sigH;
-        doc.addImage(inv.signature.dataUrl, 'PNG', sx, sy, sigW, sigH);
+        doc.addImage(inv.signature.dataUrl, 'PNG', sx, sy, sigW, sigH, 'signature', 'FAST');
         doc.setDrawColor(180);
         doc.line(sx, ph - M - 52, sx + sigW, ph - M - 52);
         doc.setFontSize(9);
@@ -1008,7 +1051,7 @@ export function renderInvoice(root, toolId) {
     if (footer) doc.text(footer, pw / 2, ph - 16, { align: 'center' });
 
     const safeClient = (inv.client.name || 'invoice').replace(/[^a-z0-9]/gi, '_').toLowerCase();
-    doc.save(`${inv.meta.number}_${safeClient}.pdf`);
+    download(doc.output('blob'), `${inv.meta.number}_${safeClient}.pdf`);
     analytics.trackToolComplete(toolId);
   }
 }

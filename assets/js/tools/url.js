@@ -1,72 +1,5 @@
 import { analytics } from '../analytics.js';
-import { $, icon, toast, download, escapeHTML } from '../utils.js';
-
-/* ---------- QR from URL (uses same QRious lib as image tool) ---------- */
-/* ---------- QR from URL ---------- */
-async function loadQRious() {
-  if (window.QRious) return window.QRious;
-  return new Promise((resolve, reject) => {
-    const s = document.createElement('script');
-    s.src = 'https://cdn.jsdelivr.net/npm/qrious@4.0.2/dist/qrious.min.js';
-    s.onload = () => window.QRious ? resolve(window.QRious) : reject(new Error('QRious failed'));
-    s.onerror = () => reject(new Error('QRious failed to load'));
-    document.head.appendChild(s);
-  });
-}
-
-function renderQrFromUrl(root, toolId) {
-  root.innerHTML = `<div class="panel">
-    <div class="field-row"><label>URL</label><input type="url" id="qru" placeholder="https://example.com" value="https://"/></div>
-    <div style="display:grid;place-items:center;margin:20px 0">
-      <canvas id="qruCanvas" style="max-width:280px"></canvas>
-    </div>
-    <div class="actions">
-      <button id="qruCopy" class="btn btn-outline">Copy URL</button>
-      <button id="qruSave" class="btn btn-primary">${icon('download', 16)} Download QR</button>
-    </div>
-  </div>`;
-
-  let qr = null;
-  let loading = false;
-
-  const update = async () => {
-    const url = root.querySelector('#qru').value || ' ';
-    if (!qr) {
-      if (loading) return;
-      loading = true;
-      try {
-        const QRious = await loadQRious();
-        qr = new QRious({ element: root.querySelector('#qruCanvas'), size: 400, value: url });
-        loading = false;
-      } catch (e) {
-        console.error(e);
-        toast('QR library failed to load', 'error');
-        loading = false;
-        return;
-      }
-    } else {
-      qr.value = url;
-    }
-    analytics.trackToolStart(toolId);
-  };
-
-  root.querySelector('#qru').addEventListener('input', update);
-  update();
-
-  root.querySelector('#qruCopy').addEventListener('click', () => {
-    navigator.clipboard.writeText(root.querySelector('#qru').value);
-    toast('Copied');
-  });
-  root.querySelector('#qruSave').addEventListener('click', () => {
-    if (!qr) return toast('QR not ready yet', 'error');
-    const a = document.createElement('a');
-    a.href = root.querySelector('#qruCanvas').toDataURL();
-    a.download = 'url-qr.png';
-    a.click();
-    analytics.trackToolComplete(toolId);
-    analytics.trackToolDownload(toolId);
-  });
-}
+import { $, icon, toast, download, escapeHTML, copyText } from '../utils.js';
 
 /* ---------- URL Encoder / Decoder ---------- */
 function renderUrlEncodeDecode(root, toolId) {
@@ -89,7 +22,7 @@ function renderUrlEncodeDecode(root, toolId) {
   root.querySelector('#ueEnc').addEventListener('click', () => run(true));
   root.querySelector('#ueDec').addEventListener('click', () => run(false));
   root.querySelector('#ueCopy').addEventListener('click', () => {
-    navigator.clipboard.writeText(root.querySelector('#ueOut').textContent); toast('Copied');
+    copyText(root.querySelector('#ueOut').textContent, 'Copied');
   });
 }
 
@@ -107,18 +40,26 @@ function renderBase64(root, toolId) {
   root.querySelector('#b64Enc').addEventListener('click', () => {
     try {
       const v = root.querySelector('#b64In').value;
-      root.querySelector('#b64Out').textContent = btoa(unescape(encodeURIComponent(v)));
+      const bytes = new TextEncoder().encode(v);
+      let bin = '';
+      for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      root.querySelector('#b64Out').textContent = btoa(bin);
       analytics.trackToolComplete(toolId);
     } catch { toast('Encode failed', 'error'); }
   });
   root.querySelector('#b64Dec').addEventListener('click', () => {
     try {
-      root.querySelector('#b64Out').textContent = decodeURIComponent(escape(atob(root.querySelector('#b64In').value.trim())));
+      // Accept URL-safe Base64 (-, _) and missing padding too.
+      let v = root.querySelector('#b64In').value.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+      while (v.length % 4) v += '=';
+      const bin = atob(v);
+      const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+      root.querySelector('#b64Out').textContent = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
       analytics.trackToolComplete(toolId);
-    } catch { toast('Invalid Base64', 'error'); }
+    } catch { toast('Not valid Base64 text (binary data can\'t be shown here)', 'error', 5000); }
   });
   root.querySelector('#b64Copy').addEventListener('click', () => {
-    navigator.clipboard.writeText(root.querySelector('#b64Out').textContent); toast('Copied');
+    copyText(root.querySelector('#b64Out').textContent, 'Copied');
   });
 }
 
@@ -134,16 +75,19 @@ function renderHtmlEntities(root, toolId) {
     <div class="field-row"><label>Result</label><div class="result-box" id="heOut"></div></div>
   </div>`;
   const map = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
-  const rev = Object.fromEntries(Object.entries(map).map(([k, v]) => [v, k]));
   root.querySelector('#heEnc').addEventListener('click', () => {
     root.querySelector('#heOut').textContent = root.querySelector('#heIn').value.replace(/[&<>"']/g, (c) => map[c]);
     analytics.trackToolComplete(toolId);
   });
   root.querySelector('#heDec').addEventListener('click', () => {
-    root.querySelector('#heOut').textContent = root.querySelector('#heIn').value.replace(/&(amp|lt|gt|quot|#39);/g, (m) => rev[m] || m);
+    // A <textarea> decodes every named and numeric entity without running any markup.
+    const ta = document.createElement('textarea');
+    ta.innerHTML = root.querySelector('#heIn').value;
+    root.querySelector('#heOut').textContent = ta.value;
+    analytics.trackToolComplete(toolId);
   });
   root.querySelector('#heCopy').addEventListener('click', () => {
-    navigator.clipboard.writeText(root.querySelector('#heOut').textContent); toast('Copied');
+    copyText(root.querySelector('#heOut').textContent, 'Copied');
   });
 }
 
@@ -185,7 +129,7 @@ function renderUtmBuilder(root, toolId) {
   };
   fields.forEach((f) => root.querySelector('#' + f).addEventListener('input', update));
   root.querySelector('#utmCopy').addEventListener('click', () => {
-    navigator.clipboard.writeText(root.querySelector('#utmOut').textContent); toast('Copied');
+    copyText(root.querySelector('#utmOut').textContent, 'Copied');
   });
   root.querySelector('#utmOpen').addEventListener('click', () => {
     const t = root.querySelector('#utmOut').textContent;
@@ -197,8 +141,10 @@ function renderUtmBuilder(root, toolId) {
 function renderFaviconGenerator(root, toolId) {
   root.innerHTML = `<div class="panel">
     <div class="tool-row">
-      <div class="field-row"><label>Emoji or 1-2 characters</label><input type="text" id="fvText" value="🚀" maxlength="2"/></div>
+      <div class="field-row"><label>Emoji or 1–2 characters</label><input type="text" id="fvText" value="🚀"/></div>
       <div class="field-row"><label>Background color</label><input type="color" id="fvBg" value="#0f172a"/></div>
+      <div class="field-row"><label>Text color</label><input type="color" id="fvFg" value="#ffffff"/></div>
+      <div class="field-row"><label>Shape</label><select id="fvShape"><option value="square">Square</option><option value="rounded" selected>Rounded</option><option value="circle">Circle</option></select></div>
       <div class="field-row"><label>Size</label><select id="fvSize"><option value="32">32×32</option><option value="64" selected>64×64</option><option value="128">128×128</option><option value="180">180×180 (Apple touch)</option><option value="512">512×512</option></select></div>
     </div>
     <div style="display:grid;place-items:center;margin:20px 0">
@@ -213,20 +159,32 @@ function renderFaviconGenerator(root, toolId) {
     const c = root.querySelector('#fvCanvas');
     c.width = size; c.height = size;
     const ctx = c.getContext('2d');
+    ctx.clearRect(0, 0, size, size);
     ctx.fillStyle = root.querySelector('#fvBg').value;
-    ctx.fillRect(0, 0, size, size);
-    ctx.font = `${size * 0.6}px -apple-system, "Segoe UI Emoji", sans-serif`;
+    const shape = root.querySelector('#fvShape').value;
+    ctx.beginPath();
+    if (shape === 'circle') ctx.arc(size / 2, size / 2, size / 2, 0, Math.PI * 2);
+    else if (shape === 'rounded' && ctx.roundRect) ctx.roundRect(0, 0, size, size, size * 0.22);
+    else ctx.rect(0, 0, size, size);
+    ctx.fill();
+    // First two grapheme clusters, so multi-codepoint emoji (👨‍💻, flags) stay intact.
+    const raw = root.querySelector('#fvText').value.trim() || '?';
+    const glyphs = typeof Intl !== 'undefined' && Intl.Segmenter
+      ? [...new Intl.Segmenter().segment(raw)].slice(0, 2).map((g) => g.segment).join('')
+      : [...raw].slice(0, 2).join('');
+    ctx.font = `600 ${size * (glyphs.length > 2 || [...glyphs].length > 1 ? 0.46 : 0.6)}px -apple-system, "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif`;
+    ctx.fillStyle = root.querySelector('#fvFg').value;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(root.querySelector('#fvText').value || '?', size / 2, size / 2 + size * 0.02);
-    analytics.trackToolComplete(toolId);
+    ctx.fillText(glyphs, size / 2, size / 2 + size * 0.03);
   };
-  ['#fvText', '#fvBg', '#fvSize'].forEach((s) => root.querySelector(s).addEventListener('input', draw));
+  ['#fvText', '#fvBg', '#fvFg', '#fvSize', '#fvShape'].forEach((s) => root.querySelector(s).addEventListener('input', draw));
   draw();
   root.querySelector('#fvDl').addEventListener('click', () => {
     const a = document.createElement('a');
     a.href = root.querySelector('#fvCanvas').toDataURL('image/png');
     a.download = `favicon-${root.querySelector('#fvSize').value}.png`; a.click();
+    analytics.trackToolComplete(toolId);
     analytics.trackToolDownload(toolId);
   });
 }
@@ -246,23 +204,23 @@ function renderMetaTags(root, toolId) {
     <div class="actions"><button id="mtCopy" class="btn btn-primary">Copy meta tags</button></div>
   </div>`;
   const update = () => {
-    const g = (id) => root.querySelector('#' + id).value.trim();
+    const g = (id) => escapeHTML(root.querySelector('#' + id).value.trim());
     const tags = [];
     if (g('mtTitle')) { tags.push(`<title>${g('mtTitle')}</title>`); tags.push(`<meta property="og:title" content="${g('mtTitle')}">`); tags.push(`<meta name="twitter:title" content="${g('mtTitle')}">`); }
     if (g('mtDesc')) { tags.push(`<meta name="description" content="${g('mtDesc')}">`); tags.push(`<meta property="og:description" content="${g('mtDesc')}">`); tags.push(`<meta name="twitter:description" content="${g('mtDesc')}">`); }
     if (g('mtUrl')) { tags.push(`<link rel="canonical" href="${g('mtUrl')}">`); tags.push(`<meta property="og:url" content="${g('mtUrl')}">`); }
     if (g('mtImg')) { tags.push(`<meta property="og:image" content="${g('mtImg')}">`); tags.push(`<meta name="twitter:image" content="${g('mtImg')}">`); }
     if (g('mtAuthor')) tags.push(`<meta name="author" content="${g('mtAuthor')}">`);
-    if (g('mtTwitter')) { tags.push(`<meta name="twitter:card" content="summary_large_image">`); tags.push(`<meta name="twitter:site" content="${g('mtTwitter')}">`); }
+    if (g('mtImg') || g('mtTwitter')) tags.push(`<meta name="twitter:card" content="${g('mtImg') ? 'summary_large_image' : 'summary'}">`);
+    if (g('mtTwitter')) tags.push(`<meta name="twitter:site" content="${g('mtTwitter').startsWith('@') ? g('mtTwitter') : '@' + g('mtTwitter')}">`);
     tags.push('<meta property="og:type" content="website">');
     tags.push('<meta name="viewport" content="width=device-width, initial-scale=1">');
     root.querySelector('#mtOut').textContent = tags.join('\n');
-    analytics.trackToolComplete(toolId);
   };
   root.querySelectorAll('input').forEach((i) => i.addEventListener('input', update));
   update();
   root.querySelector('#mtCopy').addEventListener('click', () => {
-    navigator.clipboard.writeText(root.querySelector('#mtOut').textContent); toast('Copied');
+    copyText(root.querySelector('#mtOut').textContent, 'Copied');
   });
 }
 
@@ -296,19 +254,33 @@ function renderPasswordGenerator(root, toolId) {
     if (root.querySelector('#pgDigits').checked) chars += exclude ? '23456789' : '0123456789';
     if (root.querySelector('#pgSymbols').checked) chars += '!@#$%^&*()_+-=[]{}|;:,.<>?';
     if (!chars) { root.querySelector('#pgOut').textContent = 'Select at least one character set'; return; }
-    const arr = new Uint32Array(len);
-    crypto.getRandomValues(arr);
-    let out = '';
-    for (let i = 0; i < len; i++) out += chars[arr[i] % chars.length];
-    root.querySelector('#pgOut').textContent = out;
-    analytics.trackToolComplete(toolId);
+    // Rejection sampling avoids modulo bias.
+    const pick = (set) => {
+      const limit = Math.floor(0x100000000 / set.length) * set.length;
+      const buf = new Uint32Array(1);
+      do crypto.getRandomValues(buf); while (buf[0] >= limit);
+      return set[buf[0] % set.length];
+    };
+    const sets = [
+      ['#pgUpper', exclude ? 'ABCDEFGHJKLMNPQRSTUVWXYZ' : 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'],
+      ['#pgLower', exclude ? 'abcdefghijkmnopqrstuvwxyz' : 'abcdefghijklmnopqrstuvwxyz'],
+      ['#pgDigits', exclude ? '23456789' : '0123456789'],
+      ['#pgSymbols', '!@#$%^&*()_+-=[]{}|;:,.<>?'],
+    ].filter(([id]) => root.querySelector(id).checked).map(([, set]) => set);
+    // Guarantee at least one character from every selected set, then shuffle.
+    const out = sets.map(pick);
+    while (out.length < len) out.push(pick(chars));
+    for (let i = out.length - 1; i > 0; i--) {
+      const j = Math.floor((crypto.getRandomValues(new Uint32Array(1))[0] / 0x100000000) * (i + 1));
+      [out[i], out[j]] = [out[j], out[i]];
+    }
+    root.querySelector('#pgOut').textContent = out.join('');
   };
   root.querySelector('#pgLen').addEventListener('input', (e) => root.querySelector('#pgLenVal').textContent = e.target.value);
   root.querySelectorAll('input').forEach((i) => i.addEventListener('input', gen));
   root.querySelector('#pgNew').addEventListener('click', gen);
   root.querySelector('#pgCopy').addEventListener('click', () => {
-    navigator.clipboard.writeText(root.querySelector('#pgOut').textContent);
-    toast('Password copied', 'success');
+    copyText(root.querySelector('#pgOut').textContent, 'Password copied', 'success');
     analytics.trackToolDownload(toolId);
   });
   gen();
