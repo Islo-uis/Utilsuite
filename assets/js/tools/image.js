@@ -1,5 +1,5 @@
 import { analytics } from '../analytics.js';
-import { $, $$, icon, toast, download, loadImage, canvasToBlob, fmtBytes, makeDropZone } from '../utils.js';
+import { $, $$, icon, toast, download, loadImage, canvasToBlob, fmtBytes, makeDropZone, escapeHTML } from '../utils.js';
 
 // Lazy-loaded Cropper.js
 let _cropperPromise = null;
@@ -118,124 +118,178 @@ function renderBackgroundRemover(root, toolId) {
 }
 
 /* ============================================================
-   Image Compressor
+   Shared batch runner for Compressor / Resizer / Converter.
+   Each run re-processes every image with the current settings,
+   and every result can be downloaded on its own or as a ZIP.
    ============================================================ */
-function renderCompressor(root, toolId) {
+const EXT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' };
+
+function batchImageTool(root, toolId, { prefix, dropTitle, dropHint, fieldsHTML, runLabel, zipName, process, label }) {
   let items = [];
   root.innerHTML = `
     <div class="panel">
-      <div id="icDrop"></div>
+      <div id="${prefix}Drop"></div>
       <div class="field-group">
-        <div class="field"><label>Quality <span id="icQVal">75%</span></label><input type="range" id="icQ" min="10" max="100" value="75"/></div>
-        <div class="field"><label>Format</label><select id="icFmt"><option value="image/jpeg">JPEG</option><option value="image/webp" selected>WebP</option><option value="image/png">PNG</option></select></div>
-        <button id="icRun" class="btn btn-primary">Compress</button>
-        <button id="icZip" class="btn btn-outline" disabled>${icon('archive', 16)} ZIP</button>
+        ${fieldsHTML}
+        <button id="${prefix}Run" class="btn btn-primary" disabled>${runLabel}</button>
+        <button id="${prefix}Zip" class="btn btn-outline" disabled>${icon('archive', 16)} Download all (ZIP)</button>
+        <button id="${prefix}Clear" class="btn btn-outline" disabled>Clear</button>
       </div>
-      <div id="icGrid" class="thumb-grid"></div>
+      <div id="${prefix}Grid" class="thumb-grid"></div>
     </div>`;
-  root.querySelector('#icDrop').appendChild(makeDropZone({
-    accept: 'image/*', multiple: true, title: 'Drop images to compress', hint: 'Batch processing',
-    onFiles: (files) => { files.forEach((f) => items.push({ file: f, src: URL.createObjectURL(f), blob: null })); renderGrid(); },
+  const $id = (s) => root.querySelector('#' + prefix + s);
+  $id('Drop').appendChild(makeDropZone({
+    accept: 'image/*', multiple: true, title: dropTitle, hint: dropHint,
+    onFiles: (files) => {
+      files.forEach((f) => items.push({ file: f, src: URL.createObjectURL(f), out: null }));
+      renderGrid();
+    },
   }));
-  root.querySelector('#icQ').addEventListener('input', (e) => root.querySelector('#icQVal').textContent = e.target.value + '%');
+
+  const outName = (it) => it.file.name.replace(/\.[^.]+$/, '') + (it.out.suffix || '') + '.' + EXT[it.out.blob.type];
+
   function renderGrid() {
-    const grid = root.querySelector('#icGrid');
+    const grid = $id('Grid');
     grid.innerHTML = items.map((it, i) => `
-      <div class="thumb"><img src="${it.src}" alt=""/>
-        <button class="rm" data-i="${i}">${icon('x', 12)}</button>
-        ${it.blob ? '<div class="done">' + fmtBytes(it.blob.size) + '</div>' : ''}
+      <div class="thumb"><img src="${it.src}" alt="${escapeHTML(it.file.name)}"/>
+        <button class="rm" data-i="${i}" aria-label="Remove ${escapeHTML(it.file.name)}">${icon('x', 12)}</button>
+        ${it.out ? `<button class="done dl" data-i="${i}" title="Download ${escapeHTML(outName(it))}">${icon('download', 10)} ${escapeHTML(label(it))}</button>` : ''}
       </div>`).join('');
-    grid.querySelectorAll('.rm').forEach((b) => b.addEventListener('click', () => { items.splice(+b.dataset.i, 1); renderGrid(); }));
-    root.querySelector('#icZip').disabled = !items.some((i) => i.blob);
+    grid.querySelectorAll('.rm').forEach((b) => b.addEventListener('click', () => {
+      URL.revokeObjectURL(items[+b.dataset.i].src);
+      items.splice(+b.dataset.i, 1);
+      renderGrid();
+    }));
+    grid.querySelectorAll('.dl').forEach((b) => b.addEventListener('click', () => {
+      const it = items[+b.dataset.i];
+      download(it.out.blob, outName(it));
+      analytics.trackToolDownload(toolId);
+    }));
+    $id('Run').disabled = !items.length;
+    $id('Clear').disabled = !items.length;
+    $id('Zip').disabled = !items.some((i) => i.out);
   }
-  root.querySelector('#icRun').addEventListener('click', async () => {
-    if (!items.length) return toast('No images', 'error');
-    const q = +root.querySelector('#icQ').value / 100;
-    const fmt = root.querySelector('#icFmt').value;
+
+  $id('Run').addEventListener('click', async () => {
+    if (!items.length) return toast('Add some images first', 'error');
+    const btn = $id('Run');
+    btn.disabled = true;
     analytics.trackToolStart(toolId);
-    for (const it of items) {
-      if (it.blob) continue;
-      const img = await loadImage(it.src);
-      const cvs = document.createElement('canvas');
-      cvs.width = img.naturalWidth; cvs.height = img.naturalHeight;
-      const ctx = cvs.getContext('2d');
-      if (fmt === 'image/jpeg') { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cvs.width, cvs.height); }
-      ctx.drawImage(img, 0, 0);
-      it.blob = await canvasToBlob(cvs, fmt, fmt === 'image/png' ? undefined : q);
+    let failed = 0;
+    for (let n = 0; n < items.length; n++) {
+      btn.textContent = `Working… ${n + 1}/${items.length}`;
+      const it = items[n];
+      try {
+        const img = await loadImage(it.src);
+        it.out = await process(img, it.file);
+      } catch (e) {
+        console.error(e);
+        it.out = null;
+        failed++;
+      }
     }
-    renderGrid(); analytics.trackToolComplete(toolId); toast('Compressed', 'success');
+    btn.innerHTML = runLabel;
+    renderGrid();
+    $id('Grid').scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    analytics.trackToolComplete(toolId);
+    if (failed) toast(`${failed} image(s) could not be read`, 'error');
+    else toast(items.length === 1 ? 'Done. Click the result to download.' : `Done: ${items.length} images`, 'success');
   });
-  root.querySelector('#icZip').addEventListener('click', async () => {
+
+  $id('Zip').addEventListener('click', async () => {
     const { default: JSZip } = await import('https://cdn.jsdelivr.net/npm/jszip@3.10.1/+esm');
     const zip = new JSZip();
-    const ext = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' }[root.querySelector('#icFmt').value];
-    items.forEach((it) => { if (it.blob) zip.file(it.file.name.replace(/\.[^.]+$/, '') + '.' + ext, it.blob); });
-    const blob = await zip.generateAsync({ type: 'blob' });
-    download(blob, 'compressed.zip'); analytics.trackToolDownload(toolId);
+    const used = new Set();
+    items.forEach((it) => {
+      if (!it.out) return;
+      let name = outName(it), k = 1;
+      while (used.has(name)) name = name.replace(/(\.\w+)$/, `-${k++}$1`);
+      used.add(name);
+      zip.file(name, it.out.blob);
+    });
+    download(await zip.generateAsync({ type: 'blob' }), zipName);
+    analytics.trackToolDownload(toolId);
   });
+
+  $id('Clear').addEventListener('click', () => {
+    items.forEach((it) => URL.revokeObjectURL(it.src));
+    items = [];
+    renderGrid();
+  });
+
+  return { $id };
+}
+
+function drawToCanvas(img, w, h, fmt) {
+  const cvs = document.createElement('canvas');
+  cvs.width = w; cvs.height = h;
+  const ctx = cvs.getContext('2d');
+  if (fmt === 'image/jpeg') { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, w, h); }
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(img, 0, 0, w, h);
+  return cvs;
+}
+
+// Keep JPEG/PNG/WebP as they are; anything else (GIF, BMP, SVG…) becomes PNG.
+const sameFormat = (file) => (EXT[file.type] ? file.type : 'image/png');
+
+/* ============================================================
+   Image Compressor
+   ============================================================ */
+function renderCompressor(root, toolId) {
+  const { $id } = batchImageTool(root, toolId, {
+    prefix: 'ic',
+    dropTitle: 'Drop images to compress', dropHint: 'Batch processing. Nothing is uploaded',
+    runLabel: 'Compress',
+    zipName: 'compressed.zip',
+    fieldsHTML: `
+      <div class="field"><label>Quality <span id="icQVal">75%</span></label><input type="range" id="icQ" min="10" max="100" value="75"/></div>
+      <div class="field"><label>Format</label><select id="icFmt"><option value="image/jpeg">JPEG</option><option value="image/webp" selected>WebP</option><option value="image/png">PNG (lossless)</option></select></div>
+      <div class="field"><label>Max width (px)</label><input type="number" id="icMax" placeholder="Original" min="16"/></div>`,
+    process: async (img, file) => {
+      const fmt = $id('Fmt').value;
+      const q = +$id('Q').value / 100;
+      const max = +$id('Max').value || Infinity;
+      const scale = Math.min(1, max / img.naturalWidth);
+      const cvs = drawToCanvas(img, Math.round(img.naturalWidth * scale), Math.round(img.naturalHeight * scale), fmt);
+      const blob = await canvasToBlob(cvs, fmt, fmt === 'image/png' ? undefined : q);
+      // Never hand back something bigger in the same format.
+      if (blob.size >= file.size && fmt === file.type && scale === 1) return { blob: file, orig: file.size, kept: true };
+      return { blob, orig: file.size, suffix: '_compressed' };
+    },
+    label: (it) => it.out.kept ? 'Already optimal' : `${fmtBytes(it.out.blob.size)} (−${Math.max(0, Math.round((1 - it.out.blob.size / it.out.orig) * 100))}%)`,
+  });
+  $id('Q').addEventListener('input', (e) => { $id('QVal').textContent = e.target.value + '%'; });
 }
 
 /* ============================================================
    Image Resizer (custom dimensions)
    ============================================================ */
 function renderResizer(root, toolId) {
-  let items = [];
-  root.innerHTML = `
-    <div class="panel">
-      <div id="irDrop"></div>
-      <div class="field-group">
-        <div class="field"><label>Width (px)</label><input type="number" id="irW" value="1920" min="1"/></div>
-        <div class="field"><label>Height (px)</label><input type="number" id="irH" value="1080" min="1"/></div>
-        <label class="checkbox-row"><input type="checkbox" id="irLock" checked/> Keep aspect ratio</label>
-        <button id="irRun" class="btn btn-primary">Resize</button>
-        <button id="irZip" class="btn btn-outline" disabled>${icon('archive', 16)} ZIP</button>
-      </div>
-      <div id="irGrid" class="thumb-grid"></div>
-    </div>`;
-  root.querySelector('#irDrop').appendChild(makeDropZone({
-    accept: 'image/*', multiple: true, title: 'Drop images to resize', hint: 'Batch processing',
-    onFiles: (files) => { files.forEach((f) => items.push({ file: f, src: URL.createObjectURL(f), blob: null })); renderGrid(); },
-  }));
-  function renderGrid() {
-    const grid = root.querySelector('#irGrid');
-    grid.innerHTML = items.map((it, i) => `
-      <div class="thumb"><img src="${it.src}" alt=""/>
-        <button class="rm" data-i="${i}">${icon('x', 12)}</button>
-        ${it.blob ? '<div class="done">Done</div>' : ''}
-      </div>`).join('');
-    grid.querySelectorAll('.rm').forEach((b) => b.addEventListener('click', () => { items.splice(+b.dataset.i, 1); renderGrid(); }));
-    root.querySelector('#irZip').disabled = !items.some((i) => i.blob);
-  }
-  root.querySelector('#irRun').addEventListener('click', async () => {
-    if (!items.length) return toast('No images', 'error');
-    const W = +root.querySelector('#irW').value;
-    const H = +root.querySelector('#irH').value;
-    const lock = root.querySelector('#irLock').checked;
-    analytics.trackToolStart(toolId);
-    for (const it of items) {
-      if (it.blob) continue;
-      const img = await loadImage(it.src);
+  const { $id } = batchImageTool(root, toolId, {
+    prefix: 'ir',
+    dropTitle: 'Drop images to resize', dropHint: 'Batch processing. Nothing is uploaded',
+    runLabel: 'Resize',
+    zipName: 'resized.zip',
+    fieldsHTML: `
+      <div class="field"><label>Width (px)</label><input type="number" id="irW" value="1920" min="1"/></div>
+      <div class="field"><label>Height (px)</label><input type="number" id="irH" value="1080" min="1"/></div>
+      <label class="checkbox-row"><input type="checkbox" id="irLock" checked/> Keep aspect ratio (fit inside)</label>`,
+    process: async (img, file) => {
+      const W = Math.max(1, +$id('W').value || img.naturalWidth);
+      const H = Math.max(1, +$id('H').value || img.naturalHeight);
       let w = W, h = H;
-      if (lock) {
-        const ar = img.naturalWidth / img.naturalHeight;
-        if (W / H > ar) w = Math.round(H * ar); else h = Math.round(W / ar);
+      if ($id('Lock').checked) {
+        const s = Math.min(W / img.naturalWidth, H / img.naturalHeight);
+        w = Math.max(1, Math.round(img.naturalWidth * s));
+        h = Math.max(1, Math.round(img.naturalHeight * s));
       }
-      const cvs = document.createElement('canvas');
-      cvs.width = W; cvs.height = H;
-      const ctx = cvs.getContext('2d');
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(img, Math.round((W - w) / 2), Math.round((H - h) / 2), w, h);
-      it.blob = await canvasToBlob(cvs, 'image/png');
-    }
-    renderGrid(); analytics.trackToolComplete(toolId); toast('Resized', 'success');
-  });
-  root.querySelector('#irZip').addEventListener('click', async () => {
-    const { default: JSZip } = await import('https://cdn.jsdelivr.net/npm/jszip@3.10.1/+esm');
-    const zip = new JSZip();
-    items.forEach((it) => { if (it.blob) zip.file(it.file.name.replace(/\.[^.]+$/, '') + '.png', it.blob); });
-    const blob = await zip.generateAsync({ type: 'blob' });
-    download(blob, 'resized.zip'); analytics.trackToolDownload(toolId);
+      const fmt = sameFormat(file);
+      const blob = await canvasToBlob(drawToCanvas(img, w, h, fmt), fmt, 0.92);
+      return { blob, w, h, suffix: `_${w}x${h}` };
+    },
+    label: (it) => `${it.out.w}×${it.out.h}`,
   });
 }
 
@@ -243,58 +297,23 @@ function renderResizer(root, toolId) {
    Image Converter
    ============================================================ */
 function renderConverter(root, toolId) {
-  let items = [];
-  root.innerHTML = `
-    <div class="panel">
-      <div id="cvDrop"></div>
-      <div class="field-group">
-        <div class="field"><label>Convert to</label><select id="cvFmt"><option value="image/png">PNG</option><option value="image/jpeg">JPEG</option><option value="image/webp" selected>WebP</option></select></div>
-        <div class="field"><label>Quality <span id="cvQVal">92%</span></label><input type="range" id="cvQ" min="10" max="100" value="92"/></div>
-        <button id="cvRun" class="btn btn-primary">Convert</button>
-        <button id="cvZip" class="btn btn-outline" disabled>${icon('archive', 16)} ZIP</button>
-      </div>
-      <div id="cvGrid" class="thumb-grid"></div>
-    </div>`;
-  root.querySelector('#cvDrop').appendChild(makeDropZone({
-    accept: 'image/*', multiple: true, title: 'Drop images to convert', hint: 'PNG, JPG, WebP, GIF, BMP',
-    onFiles: (files) => { files.forEach((f) => items.push({ file: f, src: URL.createObjectURL(f), blob: null })); renderGrid(); },
-  }));
-  root.querySelector('#cvQ').addEventListener('input', (e) => root.querySelector('#cvQVal').textContent = e.target.value + '%');
-  function renderGrid() {
-    const grid = root.querySelector('#cvGrid');
-    grid.innerHTML = items.map((it, i) => `
-      <div class="thumb"><img src="${it.src}" alt=""/>
-        <button class="rm" data-i="${i}">${icon('x', 12)}</button>
-        ${it.blob ? '<div class="done">' + fmtBytes(it.blob.size) + '</div>' : ''}
-      </div>`).join('');
-    grid.querySelectorAll('.rm').forEach((b) => b.addEventListener('click', () => { items.splice(+b.dataset.i, 1); renderGrid(); }));
-    root.querySelector('#cvZip').disabled = !items.some((i) => i.blob);
-  }
-  root.querySelector('#cvRun').addEventListener('click', async () => {
-    if (!items.length) return toast('No images', 'error');
-    const fmt = root.querySelector('#cvFmt').value;
-    const q = +root.querySelector('#cvQ').value / 100;
-    analytics.trackToolStart(toolId);
-    for (const it of items) {
-      if (it.blob) continue;
-      const img = await loadImage(it.src);
-      const cvs = document.createElement('canvas');
-      cvs.width = img.naturalWidth; cvs.height = img.naturalHeight;
-      const ctx = cvs.getContext('2d');
-      if (fmt === 'image/jpeg') { ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cvs.width, cvs.height); }
-      ctx.drawImage(img, 0, 0);
-      it.blob = await canvasToBlob(cvs, fmt, fmt === 'image/png' ? undefined : q);
-    }
-    renderGrid(); analytics.trackToolComplete(toolId); toast('Converted', 'success');
+  const { $id } = batchImageTool(root, toolId, {
+    prefix: 'cv',
+    dropTitle: 'Drop images to convert', dropHint: 'PNG, JPG, WebP, GIF, BMP, SVG',
+    runLabel: 'Convert',
+    zipName: 'converted.zip',
+    fieldsHTML: `
+      <div class="field"><label>Convert to</label><select id="cvFmt"><option value="image/png">PNG</option><option value="image/jpeg">JPEG</option><option value="image/webp" selected>WebP</option></select></div>
+      <div class="field"><label>Quality <span id="cvQVal">92%</span></label><input type="range" id="cvQ" min="10" max="100" value="92"/></div>`,
+    process: async (img) => {
+      const fmt = $id('Fmt').value;
+      const q = +$id('Q').value / 100;
+      const blob = await canvasToBlob(drawToCanvas(img, img.naturalWidth, img.naturalHeight, fmt), fmt, fmt === 'image/png' ? undefined : q);
+      return { blob };
+    },
+    label: (it) => `${EXT[it.out.blob.type]} · ${fmtBytes(it.out.blob.size)}`,
   });
-  root.querySelector('#cvZip').addEventListener('click', async () => {
-    const { default: JSZip } = await import('https://cdn.jsdelivr.net/npm/jszip@3.10.1/+esm');
-    const zip = new JSZip();
-    const ext = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' }[root.querySelector('#cvFmt').value];
-    items.forEach((it) => { if (it.blob) zip.file(it.file.name.replace(/\.[^.]+$/, '') + '.' + ext, it.blob); });
-    const blob = await zip.generateAsync({ type: 'blob' });
-    download(blob, 'converted.zip'); analytics.trackToolDownload(toolId);
-  });
+  $id('Q').addEventListener('input', (e) => { $id('QVal').textContent = e.target.value + '%'; });
 }
 
 /* ============================================================

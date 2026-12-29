@@ -46,7 +46,53 @@ function withTimeout(promise, ms, label) {
   ]);
 }
 
-console.log('[pdf.js] module loaded');
+// mammoth ships a UMD bundle that sets window.mammoth; it can't be import()ed.
+let _mammoth = null;
+function loadMammoth() {
+  if (!_mammoth) {
+    _mammoth = new Promise((resolve, reject) => {
+      if (window.mammoth) return resolve(window.mammoth);
+      const s = document.createElement('script');
+      s.src = 'https://cdn.jsdelivr.net/npm/mammoth@1.8.0/mammoth.browser.min.js';
+      s.onload = () => (window.mammoth ? resolve(window.mammoth) : reject(new Error('mammoth failed to load')));
+      s.onerror = () => { _mammoth = null; reject(new Error('Could not download the DOCX reader')); };
+      document.head.appendChild(s);
+    });
+  }
+  return _mammoth;
+}
+
+// Strip scripts and inline event handlers from user HTML before rendering it in the page.
+function sanitizeHtml(html) {
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  doc.querySelectorAll('script,iframe,object,embed,link,meta,base').forEach((n) => n.remove());
+  doc.querySelectorAll('*').forEach((el) => {
+    [...el.attributes].forEach((a) => {
+      if (/^on/i.test(a.name) || /^\s*javascript:/i.test(a.value)) el.removeAttribute(a.name);
+    });
+  });
+  return doc.body.innerHTML;
+}
+
+// jsPDF only embeds JPEG/PNG reliably; flatten every image to JPEG on white.
+function imageToJpeg(dataURL, maxSide = 3000) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(img.naturalWidth * scale));
+      c.height = Math.max(1, Math.round(img.naturalHeight * scale));
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, c.width, c.height);
+      ctx.drawImage(img, 0, 0, c.width, c.height);
+      resolve({ src: c.toDataURL('image/jpeg', 0.92), width: c.width, height: c.height });
+    };
+    img.onerror = () => reject(new Error('Could not decode image'));
+    img.src = dataURL;
+  });
+}
 
 const loadPdfLib = () => import('https://cdn.jsdelivr.net/npm/pdf-lib@1.17.1/+esm');
 const loadPdfLibEnc = () => import('https://cdn.jsdelivr.net/npm/@cantoo/pdf-lib@2.2.2/+esm');
@@ -104,7 +150,6 @@ function wireColumnDrop(column, acceptRegex, onFiles) {
    PDF Creator
    ============================================================ */
 function renderPdfCreator(root, toolId) {
-  console.log('[Creator] render start');
   let pages = [];
   let switcher = null;
   let uid = 0;
@@ -129,12 +174,11 @@ function renderPdfCreator(root, toolId) {
     </div>`;
 
   root.querySelector('#pcDrop').appendChild(makeDropZone({
-    accept: 'image/*,text/plain,.txt,.html,.htm,.docx,.pdf',
+    accept: 'image/*,text/plain,.txt,.html,.htm,.docx',
     multiple: true,
     title: 'Drop files to build a PDF',
     hint: 'Images, text, HTML, DOCX, or PDFs',
     onFiles: (files) => {
-      console.log('[Creator] onFiles called with', files.length, 'file(s)');
       files.forEach(addFile);
     },
   }));
@@ -143,35 +187,24 @@ function renderPdfCreator(root, toolId) {
     root.querySelector('.pdf-tool-input'),
     /\.(jpe?g|png|webp|gif|txt|html?|docx|pdf)$/i,
     (files) => {
-      console.log('[Creator] column drop with', files.length, 'file(s)');
       files.forEach(addFile);
     }
   );
 
   async function addFile(file) {
-    console.log('[Creator] addFile START', file.name, 'type:', file.type, 'size:', file.size);
     const name = file.name.toLowerCase();
     try {
       if (file.type.startsWith('image/')) {
-        console.log('[Creator] step A: reading as data URL');
-        const t0 = Date.now();
         const src = await withTimeout(readFileAsDataURL(file), 20000, 'readFileAsDataURL');
-        console.log('[Creator] step B: data URL ready in', Date.now() - t0, 'ms; length:', src ? src.length : 'null');
 
-        console.log('[Creator] step C: making thumbnail');
-        const t1 = Date.now();
         const thumb = await withTimeout(makeThumbnail(src), 20000, 'makeThumbnail');
-        console.log('[Creator] step D: thumbnail ready in', Date.now() - t1, 'ms; ok:', !!thumb);
 
         pages.push({ id: 'p' + (++uid), name: file.name, type: 'image', src, thumbnail: thumb });
-        console.log('[Creator] page pushed, total pages:', pages.length);
       } else if (file.type === 'text/plain' || name.endsWith('.txt')) {
-        console.log('[Creator] reading text file');
         const text = await readAsText(file);
         pages.push({ id: 'p' + (++uid), name: file.name, type: 'text', text, thumbnail: rasterizeTextPage(text) });
       } else if (file.type === 'text/html' || name.endsWith('.html') || name.endsWith('.htm')) {
-        console.log('[Creator] reading HTML');
-        const html = await readAsText(file);
+        const html = sanitizeHtml(await readAsText(file));
         const pageId = 'p' + (++uid);
         pages.push({ id: pageId, name: file.name, type: 'html', html, thumbnail: null });
         queueMicrotask(async () => {
@@ -182,9 +215,7 @@ function renderPdfCreator(root, toolId) {
           } catch (e) { console.warn('[Creator] html thumb failed', e); }
         });
       } else if (name.endsWith('.docx')) {
-        console.log('[Creator] reading DOCX');
-        const mammoth = await import('https://cdn.jsdelivr.net/npm/mammoth@1.8.0/mammoth.browser.min.js');
-        const lib = mammoth.default || mammoth;
+        const lib = await loadMammoth();
         const buf = await readAsArrayBuffer(file);
         const result = await lib.convertToHtml({ arrayBuffer: buf });
         const pageId = 'p' + (++uid);
@@ -201,7 +232,6 @@ function renderPdfCreator(root, toolId) {
         toast('Unsupported: ' + file.name, 'error');
         return;
       }
-      console.log('[Creator] calling refresh, pages:', pages.length);
       refresh();
     } catch (err) {
       console.error('[Creator] addFile FAILED:', err && err.message ? err.message : err);
@@ -278,13 +308,13 @@ function renderPdfCreator(root, toolId) {
         const p = pages[i];
 
         if (p.type === 'image') {
-          const props = doc.getImageProperties(p.src);
+          const img = await imageToJpeg(p.src);
           const availW = pw - margin * 2;
           const availH = ph - margin * 2;
-          const r = Math.min(availW / props.width, availH / props.height);
-          const w = props.width * r;
-          const h = props.height * r;
-          doc.addImage(p.src, 'JPEG', (pw - w) / 2, (ph - h) / 2, w, h);
+          const r = Math.min(availW / img.width, availH / img.height);
+          const w = img.width * r;
+          const h = img.height * r;
+          doc.addImage(img.src, 'JPEG', (pw - w) / 2, (ph - h) / 2, w, h);
         } else if (p.type === 'text') {
           doc.setFontSize(11);
           const lines = doc.splitTextToSize(p.text, pw - margin * 2);
@@ -300,24 +330,36 @@ function renderPdfCreator(root, toolId) {
           container.style.cssText = 'position:fixed;left:-99999px;top:0;width:794px;padding:40px;background:#fff;color:#000;font:14px/1.5 -apple-system,Segoe UI,sans-serif';
           container.innerHTML = p.html;
           document.body.appendChild(container);
-          const canvas = await html2canvas(container, { backgroundColor: '#fff', scale: 1.5 });
-          document.body.removeChild(container);
-          const src = canvas.toDataURL('image/jpeg', 0.9);
-          const props = doc.getImageProperties(src);
+          let canvas;
+          try {
+            canvas = await html2canvas(container, { backgroundColor: '#fff', scale: 1.5 });
+          } finally {
+            document.body.removeChild(container);
+          }
+          // Fit to page width and slice long documents across as many pages as needed.
           const availW = pw - margin * 2;
           const availH = ph - margin * 2;
-          const r = Math.min(availW / props.width, availH / props.height);
-          doc.addImage(src, 'JPEG', (pw - props.width * r) / 2, (ph - props.height * r) / 2, props.width * r, props.height * r);
+          const scale = availW / canvas.width;
+          const sliceH = Math.floor(availH / scale);
+          for (let y = 0, first = true; y < canvas.height; y += sliceH, first = false) {
+            if (!first) doc.addPage();
+            const h = Math.min(sliceH, canvas.height - y);
+            const part = document.createElement('canvas');
+            part.width = canvas.width;
+            part.height = h;
+            part.getContext('2d').drawImage(canvas, 0, y, canvas.width, h, 0, 0, canvas.width, h);
+            doc.addImage(part.toDataURL('image/jpeg', 0.9), 'JPEG', margin, margin, availW, h * scale);
+          }
         }
       }
-      doc.save('document.pdf');
+      download(doc.output('blob'), 'document.pdf');
       analytics.trackToolComplete(toolId);
       analytics.trackToolDownload(toolId);
       toast('PDF saved', 'success');
     } catch (err) {
       console.error(err);
       analytics.trackError(toolId, err);
-      toast('Could not build PDF', 'error');
+      toast('Could not build PDF: ' + (err && err.message ? err.message : err), 'error', 6000);
     }
     btn.disabled = false;
     btn.innerHTML = icon('file', 16) + ' Generate PDF';
@@ -347,7 +389,7 @@ function renderPdfMerge(root, toolId) {
           <div id="pmSwitcher"></div>
           <div class="actions">
             <button type="button" id="pmClear" class="btn btn-outline">Clear all</button>
-            <button type="button" id="pmGo" class="btn btn-primary">${icon('layers', 16)} Merge selected</button>
+            <button type="button" id="pmGo" class="btn btn-primary">${icon('layers', 16)} Merge into one PDF</button>
           </div>
         </div>
       </div>
@@ -472,7 +514,7 @@ function renderPdfMerge(root, toolId) {
       toast('Merge failed', 'error');
     }
     btn.disabled = false;
-    btn.innerHTML = icon('layers', 16) + ' Merge selected';
+    btn.innerHTML = icon('layers', 16) + ' Merge into one PDF';
   });
 }
 
@@ -575,7 +617,8 @@ function renderPdfSplit(root, toolId) {
 
   root.querySelector('#psGo').addEventListener('click', async () => {
     if (!pdfDoc) return;
-    const every = root.querySelector('#psEvery').checked;
+    // Nothing selected means "split every page", as the note above promises.
+    const every = root.querySelector('#psEvery').checked || selectedIds.size === 0;
     const btn = root.querySelector('#psGo');
     btn.disabled = true;
     btn.textContent = 'Splitting…';
@@ -597,7 +640,7 @@ function renderPdfSplit(root, toolId) {
             blob: new Blob([bytes], { type: 'application/pdf' }),
           });
         }
-      } else if (selectedIds.size > 0) {
+      } else {
         const indices = pages.filter((p) => selectedIds.has(p.id)).map((p) => p.pageNum - 1);
         const out = await PDFDocument.create();
         const copied = await out.copyPages(src, indices);
@@ -607,11 +650,6 @@ function renderPdfSplit(root, toolId) {
           name: 'extracted.pdf',
           blob: new Blob([bytes], { type: 'application/pdf' }),
         });
-      } else {
-        toast('Select pages or enable "Split every page"', 'error');
-        btn.disabled = false;
-        btn.innerHTML = icon('scissors', 16) + ' Split';
-        return;
       }
 
       renderResults(results);
@@ -857,8 +895,10 @@ function renderPdfCompress(root, toolId) {
         c.width = vp.width; c.height = vp.height;
         await page.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
         const img = await out.embedJpg(c.toDataURL('image/jpeg', q));
-        const p = out.addPage([vp.width, vp.height]);
-        p.drawImage(img, { x: 0, y: 0, width: vp.width, height: vp.height });
+        // Page size stays in original points; resolution only affects the embedded image.
+        const base = page.getViewport({ scale: 1 });
+        const p = out.addPage([base.width, base.height]);
+        p.drawImage(img, { x: 0, y: 0, width: base.width, height: base.height });
       }
       const bytes = await out.save();
       const origSize = pdfFile.size;
@@ -871,13 +911,14 @@ function renderPdfCompress(root, toolId) {
           <div class="stat-item"><div class="label">Compressed</div><div class="value">${fmtBytes(newSize)}</div></div>
           <div class="stat-item"><div class="label">Saved</div><div class="value" style="color:${saved > 0 ? 'var(--success)' : 'var(--text-3)'}">${saved > 0 ? saved + '%' : '—'}</div></div>
         </div>
-        <div class="actions"><button id="pcpDl" class="btn btn-primary">${icon('download', 16)} Download compressed PDF</button></div>`;
+        ${saved > 0 ? '' : `<div class="hint-note" style="margin-top:12px">The result is <b>not smaller</b> than your original, so there's nothing to gain here. This usually happens with text-only PDFs. Try a lower quality or resolution, or keep the original.</div>`}
+        <div class="actions"><button id="pcpDl" class="btn ${saved > 0 ? 'btn-primary' : 'btn-outline'}">${icon('download', 16)} Download ${saved > 0 ? 'compressed PDF' : 'anyway'}</button></div>`;
       root.querySelector('#pcpDl').addEventListener('click', () => {
         download(new Blob([bytes], { type: 'application/pdf' }), pdfFile.name.replace(/\.pdf$/i, '') + '_compressed.pdf');
         analytics.trackToolDownload(toolId);
       });
       analytics.trackToolComplete(toolId);
-      toast('Compressed' + (saved > 0 ? ' — saved ' + saved + '%' : ''), 'success');
+      toast(saved > 0 ? 'Compressed: saved ' + saved + '%' : 'Result is larger than the original', saved > 0 ? 'success' : 'info');
     } catch (e) {
       console.error(e); analytics.trackError(toolId, e); toast('Compression failed', 'error');
     }
@@ -1101,149 +1142,6 @@ function pixelDiffPercent(cA, cB) {
 }
 
 /* ============================================================
-   PDF Redact
-   ============================================================ */
-function renderPdfRedact(root, toolId) {
-  let pdfFile = null, pdfjsDoc = null, currentPage = 1;
-  let redactionsByPage = {};
-  root.innerHTML = `
-    <div class="panel">
-      <div id="prDrop"></div>
-      <div id="prWorkspace" class="hidden">
-        <div class="format-note"><b>Note:</b> Rasterizes pages — redacted content is permanently removed.</div>
-        <div class="redact-toolbar">
-          <button id="prPrev" class="btn btn-outline btn-sm">←</button>
-          <span id="prPageLabel" class="muted">Page 1 / 1</span>
-          <button id="prNext" class="btn btn-outline btn-sm">→</button>
-          <button id="prClearBoxes" class="btn btn-outline btn-sm">Clear boxes</button>
-          <button id="prGo" class="btn btn-primary btn-sm">${icon('download', 14)} Export redacted PDF</button>
-        </div>
-        <div class="redact-canvas-wrap"><div id="prCanvasStack" class="redact-canvas-stack"></div></div>
-        <p class="crop-hint">Click and drag over the page to draw a redaction box.</p>
-      </div>
-    </div>`;
-  root.querySelector('#prDrop').appendChild(makeDropZone({
-    accept: '.pdf,application/pdf', multiple: false,
-    title: 'Drop a PDF to redact', hint: 'Draw boxes over sensitive information',
-    onFiles: ([f]) => load(f),
-  }));
-  async function load(file) {
-    pdfFile = file;
-    const pdfjsLib = await loadPdfjs();
-    pdfjsDoc = await pdfjsLib.getDocument({ data: await readAsArrayBuffer(file) }).promise;
-    root.querySelector('#prWorkspace').classList.remove('hidden');
-    redactionsByPage = {};
-    await renderPage(1);
-  }
-  async function renderPage(n) {
-    currentPage = n;
-    root.querySelector('#prPageLabel').textContent = 'Page ' + n + ' / ' + pdfjsDoc.numPages;
-    const page = await pdfjsDoc.getPage(n);
-    const vp = page.getViewport({ scale: 1.4 });
-    const c = document.createElement('canvas');
-    c.width = vp.width; c.height = vp.height;
-    await page.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
-    const stack = root.querySelector('#prCanvasStack');
-    stack.innerHTML = '';
-    stack.appendChild(c);
-    const overlay = document.createElement('div');
-    overlay.className = 'redact-overlay';
-    overlay.style.width = c.width + 'px';
-    overlay.style.height = c.height + 'px';
-    stack.appendChild(overlay);
-    (redactionsByPage[n] || []).forEach((r) => overlay.appendChild(boxEl(r, overlay, n)));
-    let start = null, live = null;
-    overlay.addEventListener('mousedown', (e) => {
-      if (e.button !== 0) return;
-      const rect = overlay.getBoundingClientRect();
-      start = { x: e.clientX - rect.left, y: e.clientY - rect.top };
-      live = document.createElement('div');
-      live.className = 'redact-box live';
-      overlay.appendChild(live);
-    });
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
-    function onMove(e) {
-      if (!start || !live) return;
-      const rect = overlay.getBoundingClientRect();
-      const x = e.clientX - rect.left, y = e.clientY - rect.top;
-      const left = Math.min(x, start.x), top = Math.min(y, start.y);
-      const w = Math.abs(x - start.x), h = Math.abs(y - start.y);
-      Object.assign(live.style, { left: left + 'px', top: top + 'px', width: w + 'px', height: h + 'px' });
-    }
-    function onUp() {
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
-      if (!live || !start) return;
-      const rect = live.getBoundingClientRect();
-      const overlayRect = overlay.getBoundingClientRect();
-      const box = { x: rect.left - overlayRect.left, y: rect.top - overlayRect.top, w: rect.width, h: rect.height };
-      live.remove();
-      if (box.w < 4 || box.h < 4) { start = null; live = null; return; }
-      redactionsByPage[n] = redactionsByPage[n] || [];
-      redactionsByPage[n].push(box);
-      overlay.appendChild(boxEl(box, overlay, n));
-      start = null; live = null;
-    }
-  }
-  function boxEl(box, overlay, pageNum) {
-    const el = document.createElement('div');
-    el.className = 'redact-box';
-    Object.assign(el.style, { left: box.x + 'px', top: box.y + 'px', width: box.w + 'px', height: box.h + 'px' });
-    el.addEventListener('dblclick', () => {
-      el.remove();
-      const arr = redactionsByPage[pageNum] || [];
-      const idx = arr.indexOf(box);
-      if (idx >= 0) arr.splice(idx, 1);
-    });
-    return el;
-  }
-  root.querySelector('#prPrev').addEventListener('click', () => { if (currentPage > 1) renderPage(currentPage - 1); });
-  root.querySelector('#prNext').addEventListener('click', () => { if (currentPage < pdfjsDoc.numPages) renderPage(currentPage + 1); });
-  root.querySelector('#prClearBoxes').addEventListener('click', () => { redactionsByPage[currentPage] = []; renderPage(currentPage); });
-  root.querySelector('#prGo').addEventListener('click', async () => {
-    if (!pdfjsDoc) return;
-    const btn = root.querySelector('#prGo');
-    btn.disabled = true;
-    btn.textContent = 'Exporting…';
-    analytics.trackToolStart(toolId);
-    try {
-      const { PDFDocument } = await loadPdfLib();
-      const out = await PDFDocument.create();
-      for (let i = 1; i <= pdfjsDoc.numPages; i++) {
-        const page = await pdfjsDoc.getPage(i);
-        const vp = page.getViewport({ scale: 2 });
-        const c = document.createElement('canvas');
-        c.width = vp.width; c.height = vp.height;
-        await page.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
-        const pageRenders = page.getViewport({ scale: 1.4 });
-        const sx = vp.width / pageRenders.width;
-        const sy = vp.height / pageRenders.height;
-        const boxes = redactionsByPage[i] || [];
-        const ctx = c.getContext('2d');
-        boxes.forEach((b) => {
-          ctx.fillStyle = '#000';
-          ctx.fillRect(b.x * sx, b.y * sy, b.w * sx, b.h * sy);
-        });
-        const dataUrl = c.toDataURL('image/jpeg', 0.92);
-        const img = await out.embedJpg(dataUrl);
-        const p = out.addPage([vp.width, vp.height]);
-        p.drawImage(img, { x: 0, y: 0, width: vp.width, height: vp.height });
-      }
-      const bytes = await out.save();
-      download(new Blob([bytes], { type: 'application/pdf' }), 'redacted.pdf');
-      analytics.trackToolComplete(toolId);
-      analytics.trackToolDownload(toolId);
-      toast('Redacted PDF exported', 'success');
-    } catch (err) {
-      console.error(err); analytics.trackError(toolId, err); toast('Export failed', 'error');
-    }
-    btn.disabled = false;
-    btn.innerHTML = icon('download', 14) + ' Export redacted PDF';
-  });
-}
-
-/* ============================================================
    PDF Password Protect
    ============================================================ */
 function renderPdfPassword(root, toolId) {
@@ -1280,22 +1178,26 @@ function renderPdfPassword(root, toolId) {
       const mod = await loadPdfLibEnc();
       const PDFDocument = mod.PDFDocument || (mod.default && mod.default.PDFDocument);
       const buf = await readAsArrayBuffer(pdfFile);
-      const pdf = await PDFDocument.load(buf, { ignoreEncryption: true });
-      const bytes = await pdf.save({
+      const pdf = await PDFDocument.load(buf);
+      // encrypt() must be called before save(); passing passwords to save() does nothing.
+      pdf.encrypt({
         userPassword: userPwd,
         ownerPassword: ownerPwd,
         permissions: {
-          printing: root.querySelector('#ppAllowPrint').checked ? 'highResolution' : undefined,
+          printing: root.querySelector('#ppAllowPrint').checked ? 'highResolution' : false,
           copying: root.querySelector('#ppAllowCopy').checked,
+          modifying: false,
+          annotating: false,
         },
       });
+      const bytes = await pdf.save();
       download(new Blob([bytes], { type: 'application/pdf' }), pdfFile.name.replace(/\.pdf$/i, '') + '_protected.pdf');
       analytics.trackToolComplete(toolId);
       analytics.trackToolDownload(toolId);
       toast('Encrypted PDF saved', 'success');
     } catch (err) {
       console.error(err); analytics.trackError(toolId, err);
-      toast('Encryption failed', 'error');
+      toast(/encrypted/i.test(err.message) ? 'This PDF is already password-protected. Unlock it first.' : 'Encryption failed', 'error', 6000);
     }
     btn.disabled = false;
     btn.innerHTML = icon('lock', 16) + ' Encrypt PDF';
@@ -1324,15 +1226,218 @@ function renderPdfUnlock(root, toolId) {
   root.querySelector('#puGo').addEventListener('click', async () => {
     if (!pdfFile) return;
     const pwd = root.querySelector('#puPwd').value;
+    const btn = root.querySelector('#puGo');
+    btn.disabled = true;
+    analytics.trackToolStart(toolId);
     try {
-      const { PDFDocument } = await loadPdfLib();
-      const src = await PDFDocument.load(await readAsArrayBuffer(pdfFile), { password: pwd, ignoreEncryption: true });
-      const bytes = await src.save();
+      // @cantoo/pdf-lib can decrypt; plain pdf-lib silently ignores the password.
+      const mod = await loadPdfLibEnc();
+      const PDFDocument = mod.PDFDocument || (mod.default && mod.default.PDFDocument);
+      const buf = await readAsArrayBuffer(pdfFile);
+      let src;
+      try {
+        src = await PDFDocument.load(buf, { password: pwd });
+      } catch (e) {
+        if (/password incorrect/i.test(e.message)) throw new Error('Wrong password.');
+        if (/is encrypted|needs password/i.test(e.message)) throw new Error('This PDF needs a password. Enter it above.');
+        throw e;
+      }
+      if (!src.isEncrypted && !pwd) toast('This PDF has no password. Saved a copy anyway.', 'info');
+      // Copy pages into a fresh document so no encryption dictionary carries over.
+      const out = await PDFDocument.create();
+      (await out.copyPages(src, src.getPageIndices())).forEach((p) => out.addPage(p));
+      const bytes = await out.save();
       download(new Blob([bytes], { type: 'application/pdf' }), pdfFile.name.replace(/\.pdf$/i, '') + '_unlocked.pdf');
       analytics.trackToolComplete(toolId);
       analytics.trackToolDownload(toolId);
       toast('Password removed', 'success');
-    } catch (e) { console.error(e); toast('Wrong password or unsupported encryption', 'error'); }
+    } catch (e) {
+      console.error(e); analytics.trackError(toolId, e);
+      toast(e.message.length < 80 ? e.message : 'Could not unlock this PDF (unsupported encryption).', 'error', 6000);
+    }
+    btn.disabled = false;
+  });
+}
+
+/* ============================================================
+   Shared: render a PDF page into a stack with a positioned overlay.
+   Positions on the overlay are stored as fractions of the page (0–1),
+   so they stay correct however the preview is scaled on screen.
+   ============================================================ */
+async function renderPageWithOverlay(pdfjsDoc, n, stack) {
+  const page = await pdfjsDoc.getPage(n);
+  const vp = page.getViewport({ scale: 1.4 });
+  const c = document.createElement('canvas');
+  c.width = vp.width; c.height = vp.height;
+  await page.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
+  stack.innerHTML = '';
+  stack.appendChild(c);
+  const overlay = document.createElement('div');
+  overlay.className = 'redact-overlay';
+  stack.appendChild(overlay);
+  return overlay;
+}
+
+function fracPoint(overlay, e) {
+  const r = overlay.getBoundingClientRect();
+  return {
+    x: Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)),
+    y: Math.max(0, Math.min(1, (e.clientY - r.top) / r.height)),
+  };
+}
+
+function placeFrac(el, b) {
+  Object.assign(el.style, {
+    left: b.x * 100 + '%', top: b.y * 100 + '%',
+    width: b.w * 100 + '%', height: b.h != null ? b.h * 100 + '%' : 'auto',
+  });
+}
+
+/* ============================================================
+   PDF Redact
+   ============================================================ */
+function renderPdfRedact(root, toolId) {
+  let pdfjsDoc = null, pdfFile = null, currentPage = 1;
+  let redactionsByPage = {};
+  root.innerHTML = `
+    <div class="panel">
+      <div id="prDrop"></div>
+      <div id="prWorkspace" class="hidden">
+        <div class="format-note"><b>Note:</b> Pages are flattened to images on export, so redacted content is permanently removed (text is no longer selectable).</div>
+        <div class="redact-toolbar">
+          <button id="prPrev" class="btn btn-outline btn-sm" aria-label="Previous page">←</button>
+          <span id="prPageLabel" class="muted">Page 1 / 1</span>
+          <button id="prNext" class="btn btn-outline btn-sm" aria-label="Next page">→</button>
+          <button id="prUndo" class="btn btn-outline btn-sm">Undo</button>
+          <button id="prClearBoxes" class="btn btn-outline btn-sm">Clear page</button>
+          <span id="prCount" class="muted"></span>
+          <button id="prGo" class="btn btn-primary btn-sm">${icon('download', 14)} Export redacted PDF</button>
+        </div>
+        <div class="redact-canvas-wrap"><div id="prCanvasStack" class="redact-canvas-stack"></div></div>
+        <p class="crop-hint">Drag over the page to draw a box. Double-click a box to remove it.</p>
+      </div>
+    </div>`;
+  root.querySelector('#prDrop').appendChild(makeDropZone({
+    accept: '.pdf,application/pdf', multiple: false,
+    title: 'Drop a PDF to redact', hint: 'Draw boxes over sensitive information',
+    onFiles: ([f]) => load(f),
+  }));
+
+  async function load(file) {
+    try {
+      const pdfjsLib = await loadPdfjs();
+      pdfjsDoc = await pdfjsLib.getDocument({ data: await readAsArrayBuffer(file) }).promise;
+      pdfFile = file;
+      redactionsByPage = {};
+      root.querySelector('#prWorkspace').classList.remove('hidden');
+      analytics.trackToolStart(toolId);
+      await renderPage(1);
+    } catch (err) {
+      console.error(err);
+      toast(err && err.name === 'PasswordException' ? 'This PDF is password-protected. Unlock it first.' : 'Could not open ' + file.name, 'error', 6000);
+    }
+  }
+
+  function updateCount() {
+    const total = Object.values(redactionsByPage).reduce((n, a) => n + a.length, 0);
+    root.querySelector('#prCount').textContent = total ? total + ' box' + (total === 1 ? '' : 'es') : '';
+  }
+
+  async function renderPage(n) {
+    currentPage = n;
+    root.querySelector('#prPageLabel').textContent = 'Page ' + n + ' / ' + pdfjsDoc.numPages;
+    const overlay = await renderPageWithOverlay(pdfjsDoc, n, root.querySelector('#prCanvasStack'));
+    const boxes = (redactionsByPage[n] = redactionsByPage[n] || []);
+
+    const addBoxEl = (b) => {
+      const el = document.createElement('div');
+      el.className = 'redact-box';
+      placeFrac(el, b);
+      el.addEventListener('pointerdown', (e) => e.stopPropagation());
+      el.addEventListener('dblclick', () => {
+        const i = boxes.indexOf(b);
+        if (i >= 0) boxes.splice(i, 1);
+        el.remove();
+        updateCount();
+      });
+      overlay.appendChild(el);
+    };
+    boxes.forEach(addBoxEl);
+    updateCount();
+
+    let start = null, live = null;
+    overlay.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      overlay.setPointerCapture(e.pointerId);
+      start = fracPoint(overlay, e);
+      live = document.createElement('div');
+      live.className = 'redact-box live';
+      overlay.appendChild(live);
+    });
+    overlay.addEventListener('pointermove', (e) => {
+      if (!start) return;
+      const p = fracPoint(overlay, e);
+      placeFrac(live, { x: Math.min(p.x, start.x), y: Math.min(p.y, start.y), w: Math.abs(p.x - start.x), h: Math.abs(p.y - start.y) });
+    });
+    const finish = (e) => {
+      if (!start) return;
+      const p = fracPoint(overlay, e);
+      const b = { x: Math.min(p.x, start.x), y: Math.min(p.y, start.y), w: Math.abs(p.x - start.x), h: Math.abs(p.y - start.y) };
+      live.remove();
+      start = null; live = null;
+      const r = overlay.getBoundingClientRect();
+      if (b.w * r.width < 4 || b.h * r.height < 4) return;
+      boxes.push(b);
+      addBoxEl(b);
+      updateCount();
+    };
+    overlay.addEventListener('pointerup', finish);
+    overlay.addEventListener('pointercancel', () => { if (live) live.remove(); start = null; live = null; });
+  }
+
+  root.querySelector('#prPrev').addEventListener('click', () => { if (pdfjsDoc && currentPage > 1) renderPage(currentPage - 1); });
+  root.querySelector('#prNext').addEventListener('click', () => { if (pdfjsDoc && currentPage < pdfjsDoc.numPages) renderPage(currentPage + 1); });
+  root.querySelector('#prUndo').addEventListener('click', () => {
+    const arr = redactionsByPage[currentPage];
+    if (arr && arr.length) { arr.pop(); renderPage(currentPage); }
+  });
+  root.querySelector('#prClearBoxes').addEventListener('click', () => { redactionsByPage[currentPage] = []; renderPage(currentPage); });
+  root.querySelector('#prGo').addEventListener('click', async () => {
+    if (!pdfjsDoc) return;
+    const total = Object.values(redactionsByPage).reduce((n, a) => n + a.length, 0);
+    if (!total && !confirm('No redaction boxes drawn. Export a flattened copy anyway?')) return;
+    const btn = root.querySelector('#prGo');
+    btn.disabled = true;
+    btn.textContent = 'Exporting…';
+    try {
+      const { PDFDocument } = await loadPdfLib();
+      const out = await PDFDocument.create();
+      for (let i = 1; i <= pdfjsDoc.numPages; i++) {
+        const page = await pdfjsDoc.getPage(i);
+        const base = page.getViewport({ scale: 1 });
+        const vp = page.getViewport({ scale: 2 });
+        const c = document.createElement('canvas');
+        c.width = vp.width; c.height = vp.height;
+        const ctx = c.getContext('2d');
+        await page.render({ canvasContext: ctx, viewport: vp }).promise;
+        ctx.fillStyle = '#000';
+        (redactionsByPage[i] || []).forEach((b) => ctx.fillRect(b.x * c.width, b.y * c.height, b.w * c.width, b.h * c.height));
+        const img = await out.embedJpg(c.toDataURL('image/jpeg', 0.92));
+        // Keep the original page size in points; the image is just higher resolution.
+        const p = out.addPage([base.width, base.height]);
+        p.drawImage(img, { x: 0, y: 0, width: base.width, height: base.height });
+      }
+      const bytes = await out.save();
+      download(new Blob([bytes], { type: 'application/pdf' }), pdfFile.name.replace(/\.pdf$/i, '') + '_redacted.pdf');
+      analytics.trackToolComplete(toolId);
+      analytics.trackToolDownload(toolId);
+      toast('Redacted PDF exported', 'success');
+    } catch (err) {
+      console.error(err); analytics.trackError(toolId, err); toast('Export failed', 'error');
+    }
+    btn.disabled = false;
+    btn.innerHTML = icon('download', 14) + ' Export redacted PDF';
   });
 }
 
@@ -1340,31 +1445,34 @@ function renderPdfUnlock(root, toolId) {
    PDF Sign
    ============================================================ */
 function renderPdfSign(root, toolId) {
-  let pdfFile = null, pdfjsDoc = null, sigDataURL = null, currentPage = 1;
+  let pdfFile = null, pdfjsDoc = null, sigDataURL = null, sigAspect = 3, currentPage = 1;
   let sigByPage = {};
   root.innerHTML = `
     <div class="panel">
       <div id="psgDrop"></div>
       <div id="psgWorkspace" class="hidden">
         <div class="sig-source">
-          <p class="muted">Draw your signature below, or upload a transparent PNG.</p>
-          <canvas id="sigPad" width="600" height="180"></canvas>
+          <p class="muted">Draw your signature below, or upload an image (a transparent PNG looks best).</p>
+          <canvas id="sigPad" width="600" height="180" style="background:#fff;touch-action:none"></canvas>
           <div class="sig-actions">
             <button id="sigClear" class="btn btn-outline btn-sm">Clear</button>
             <label class="btn btn-outline btn-sm" style="cursor:pointer">
-              ${icon('upload', 14)} Upload PNG
-              <input type="file" id="sigUpload" accept="image/png,image/*" class="hidden"/>
+              ${icon('upload', 14)} Upload image
+              <input type="file" id="sigUpload" accept="image/*" class="hidden"/>
             </label>
           </div>
         </div>
         <div class="redact-toolbar">
-          <button id="psgPrev" class="btn btn-outline btn-sm">←</button>
+          <button id="psgPrev" class="btn btn-outline btn-sm" aria-label="Previous page">←</button>
           <span id="psgPageLabel" class="muted">Page 1 / 1</span>
-          <button id="psgNext" class="btn btn-outline btn-sm">→</button>
-          <button id="psgPlace" class="btn btn-outline btn-sm">Place signature on this page</button>
+          <button id="psgNext" class="btn btn-outline btn-sm" aria-label="Next page">→</button>
+          <button id="psgPlace" class="btn btn-outline btn-sm">Place on this page</button>
+          <button id="psgRemove" class="btn btn-outline btn-sm">Remove from page</button>
+          <label class="muted" style="display:flex;align-items:center;gap:6px">Size <input type="range" id="psgSize" min="10" max="70" value="30"/></label>
           <button id="psgGo" class="btn btn-primary btn-sm">${icon('download', 14)} Export signed PDF</button>
         </div>
         <div class="redact-canvas-wrap"><div id="psgCanvasStack" class="redact-canvas-stack"></div></div>
+        <p class="crop-hint">Drag the signature to position it.</p>
       </div>
     </div>`;
   root.querySelector('#psgDrop').appendChild(makeDropZone({
@@ -1372,128 +1480,169 @@ function renderPdfSign(root, toolId) {
     title: 'Drop a PDF to sign', hint: 'Draw a signature and place it on any page',
     onFiles: ([f]) => load(f),
   }));
+
+  // ---- Signature pad (transparent background, pointer events for mouse/touch/pen) ----
   const pad = root.querySelector('#sigPad');
   const padCtx = pad.getContext('2d');
-  let drawing = false;
+  let drawing = false, hasInk = false;
   const pos = (e) => {
     const r = pad.getBoundingClientRect();
-    const t = e.touches ? e.touches[0] : e;
-    return { x: (t.clientX - r.left) * (pad.width / r.width), y: (t.clientY - r.top) * (pad.height / r.height) };
+    return { x: (e.clientX - r.left) * (pad.width / r.width), y: (e.clientY - r.top) * (pad.height / r.height) };
   };
-  const start = (e) => { e.preventDefault(); drawing = true; const p = pos(e); padCtx.beginPath(); padCtx.moveTo(p.x, p.y); };
-  const move = (e) => {
-    if (!drawing) return;
+  pad.addEventListener('pointerdown', (e) => {
     e.preventDefault();
+    pad.setPointerCapture(e.pointerId);
+    drawing = true;
     const p = pos(e);
-    padCtx.lineWidth = 3;
-    padCtx.lineCap = 'round';
-    padCtx.strokeStyle = '#0f172a';
-    padCtx.lineTo(p.x, p.y);
-    padCtx.stroke();
+    padCtx.lineWidth = 3; padCtx.lineCap = 'round'; padCtx.lineJoin = 'round'; padCtx.strokeStyle = '#0f172a';
+    padCtx.beginPath(); padCtx.moveTo(p.x, p.y);
+  });
+  pad.addEventListener('pointermove', (e) => {
+    if (!drawing) return;
+    const p = pos(e);
+    padCtx.lineTo(p.x, p.y); padCtx.stroke();
+    hasInk = true;
+  });
+  const endStroke = () => {
+    if (!drawing) return;
+    drawing = false;
+    if (hasInk) { sigDataURL = trimmedSignature(); refreshSig(); }
   };
-  const end = () => { drawing = false; sigDataURL = pad.toDataURL('image/png'); };
-  pad.addEventListener('mousedown', start);
-  pad.addEventListener('mousemove', move);
-  window.addEventListener('mouseup', end);
-  pad.addEventListener('touchstart', start, { passive: false });
-  pad.addEventListener('touchmove', move, { passive: false });
-  pad.addEventListener('touchend', end);
-  padCtx.fillStyle = '#fff';
-  padCtx.fillRect(0, 0, pad.width, pad.height);
+  pad.addEventListener('pointerup', endStroke);
+  pad.addEventListener('pointercancel', endStroke);
+
+  // Crop the drawing to its ink so placement and sizing feel natural.
+  function trimmedSignature() {
+    const { width: w, height: h } = pad;
+    const data = padCtx.getImageData(0, 0, w, h).data;
+    let x0 = w, y0 = h, x1 = -1, y1 = -1;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      if (data[(y * w + x) * 4 + 3] > 0) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+    }
+    if (x1 < 0) return null;
+    const m = 4;
+    x0 = Math.max(0, x0 - m); y0 = Math.max(0, y0 - m); x1 = Math.min(w - 1, x1 + m); y1 = Math.min(h - 1, y1 + m);
+    const c = document.createElement('canvas');
+    c.width = x1 - x0 + 1; c.height = y1 - y0 + 1;
+    c.getContext('2d').drawImage(pad, x0, y0, c.width, c.height, 0, 0, c.width, c.height);
+    sigAspect = c.width / c.height;
+    return c.toDataURL('image/png');
+  }
+
   root.querySelector('#sigClear').addEventListener('click', () => {
-    padCtx.fillStyle = '#fff';
-    padCtx.fillRect(0, 0, pad.width, pad.height);
-    sigDataURL = null;
+    padCtx.clearRect(0, 0, pad.width, pad.height);
+    hasInk = false; sigDataURL = null;
+    refreshSig();
   });
   root.querySelector('#sigUpload').addEventListener('change', async (e) => {
-    const f = e.target.files[0]; if (!f) return;
-    sigDataURL = await readFileAsDataURL(f);
-    toast('Signature uploaded');
+    const f = e.target.files[0]; e.target.value = '';
+    if (!f) return;
+    try {
+      // Re-encode as PNG so JPEG/WebP uploads embed correctly.
+      const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = URL.createObjectURL(f); });
+      const c = document.createElement('canvas');
+      c.width = img.naturalWidth; c.height = img.naturalHeight;
+      c.getContext('2d').drawImage(img, 0, 0);
+      URL.revokeObjectURL(img.src);
+      sigDataURL = c.toDataURL('image/png');
+      sigAspect = c.width / c.height;
+      refreshSig();
+      toast('Signature loaded', 'success');
+    } catch { toast('Could not read that image', 'error'); }
   });
+
   async function load(file) {
-    pdfFile = file;
-    const pdfjsLib = await loadPdfjs();
-    pdfjsDoc = await pdfjsLib.getDocument({ data: await readAsArrayBuffer(file) }).promise;
-    root.querySelector('#psgWorkspace').classList.remove('hidden');
-    sigByPage = {};
-    await renderPage(1);
+    try {
+      const pdfjsLib = await loadPdfjs();
+      pdfjsDoc = await pdfjsLib.getDocument({ data: await readAsArrayBuffer(file) }).promise;
+      pdfFile = file;
+      sigByPage = {};
+      root.querySelector('#psgWorkspace').classList.remove('hidden');
+      analytics.trackToolStart(toolId);
+      await renderPage(1);
+    } catch (err) {
+      console.error(err);
+      toast(err && err.name === 'PasswordException' ? 'This PDF is password-protected. Unlock it first.' : 'Could not open ' + file.name, 'error', 6000);
+    }
   }
+
+  let overlay = null;
   async function renderPage(n) {
     currentPage = n;
     root.querySelector('#psgPageLabel').textContent = 'Page ' + n + ' / ' + pdfjsDoc.numPages;
-    const page = await pdfjsDoc.getPage(n);
-    const vp = page.getViewport({ scale: 1.4 });
-    const c = document.createElement('canvas');
-    c.width = vp.width; c.height = vp.height;
-    await page.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
-    const stack = root.querySelector('#psgCanvasStack');
-    stack.innerHTML = '';
-    stack.appendChild(c);
-    const sig = sigByPage[n];
-    if (sig && sigDataURL) {
-      const img = document.createElement('img');
-      img.src = sigDataURL;
-      img.className = 'sig-overlay';
-      Object.assign(img.style, { left: sig.x + 'px', top: sig.y + 'px', width: sig.w + 'px', height: 'auto', position: 'absolute' });
-      const overlay = document.createElement('div');
-      overlay.className = 'redact-overlay';
-      overlay.style.width = c.width + 'px';
-      overlay.style.height = c.height + 'px';
-      overlay.appendChild(img);
-      stack.appendChild(overlay);
-      let sx = 0, sy = 0, origX = 0, origY = 0;
-      img.addEventListener('mousedown', (e) => {
-        e.preventDefault();
-        sx = e.clientX; sy = e.clientY; origX = sig.x; origY = sig.y;
-        const onMove = (ev) => {
-          sig.x = origX + (ev.clientX - sx);
-          sig.y = origY + (ev.clientY - sy);
-          img.style.left = sig.x + 'px';
-          img.style.top = sig.y + 'px';
-        };
-        const onUp = () => { window.removeEventListener('mousemove', onMove); window.removeEventListener('mouseup', onUp); };
-        window.addEventListener('mousemove', onMove);
-        window.addEventListener('mouseup', onUp);
-      });
-    }
+    overlay = await renderPageWithOverlay(pdfjsDoc, n, root.querySelector('#psgCanvasStack'));
+    overlay.style.cursor = 'default';
+    refreshSig();
   }
+
+  function refreshSig() {
+    if (!overlay) return;
+    overlay.innerHTML = '';
+    const sig = sigByPage[currentPage];
+    if (sig) root.querySelector('#psgSize').value = Math.round(sig.w * 100);
+    if (!sig || !sigDataURL) return;
+    const img = document.createElement('img');
+    img.src = sigDataURL;
+    img.className = 'sig-overlay';
+    img.draggable = false;
+    img.style.position = 'absolute';
+    img.style.touchAction = 'none';
+    img.style.cursor = 'move';
+    placeFrac(img, sig);
+    overlay.appendChild(img);
+    let start = null;
+    img.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      img.setPointerCapture(e.pointerId);
+      start = { p: fracPoint(overlay, e), x: sig.x, y: sig.y };
+    });
+    img.addEventListener('pointermove', (e) => {
+      if (!start) return;
+      const p = fracPoint(overlay, e);
+      const hFrac = img.getBoundingClientRect().height / overlay.getBoundingClientRect().height;
+      sig.x = Math.max(0, Math.min(1 - sig.w, start.x + p.x - start.p.x));
+      sig.y = Math.max(0, Math.min(1 - hFrac, start.y + p.y - start.p.y));
+      placeFrac(img, sig);
+    });
+    const stop = () => { start = null; };
+    img.addEventListener('pointerup', stop);
+    img.addEventListener('pointercancel', stop);
+  }
+
+  root.querySelector('#psgSize').addEventListener('input', (e) => {
+    const sig = sigByPage[currentPage];
+    if (!sig) return;
+    sig.w = Math.min(+e.target.value / 100, 1 - sig.x);
+    refreshSig();
+  });
   root.querySelector('#psgPlace').addEventListener('click', () => {
     if (!sigDataURL) return toast('Draw or upload a signature first', 'error');
-    sigByPage[currentPage] = { x: 40, y: 40, w: 200 };
-    renderPage(currentPage);
+    sigByPage[currentPage] = { x: 0.55, y: 0.8, w: +root.querySelector('#psgSize').value / 100 };
+    refreshSig();
   });
-  root.querySelector('#psgPrev').addEventListener('click', () => { if (currentPage > 1) renderPage(currentPage - 1); });
-  root.querySelector('#psgNext').addEventListener('click', () => { if (currentPage < pdfjsDoc.numPages) renderPage(currentPage + 1); });
+  root.querySelector('#psgRemove').addEventListener('click', () => { delete sigByPage[currentPage]; refreshSig(); });
+  root.querySelector('#psgPrev').addEventListener('click', () => { if (pdfjsDoc && currentPage > 1) renderPage(currentPage - 1); });
+  root.querySelector('#psgNext').addEventListener('click', () => { if (pdfjsDoc && currentPage < pdfjsDoc.numPages) renderPage(currentPage + 1); });
   root.querySelector('#psgGo').addEventListener('click', async () => {
     if (!pdfjsDoc) return;
+    if (!sigDataURL || !Object.keys(sigByPage).length) return toast('Place your signature on at least one page first', 'error');
     const btn = root.querySelector('#psgGo');
     btn.disabled = true;
     btn.textContent = 'Exporting…';
-    analytics.trackToolStart(toolId);
     try {
       const { PDFDocument } = await loadPdfLib();
-      const buf = await readAsArrayBuffer(pdfFile);
-      const pdf = await PDFDocument.load(buf, { ignoreEncryption: true });
+      const pdf = await PDFDocument.load(await readAsArrayBuffer(pdfFile));
+      const sigImg = await pdf.embedPng(await (await fetch(sigDataURL)).arrayBuffer());
       const pages = pdf.getPages();
-      for (let i = 1; i <= pdfjsDoc.numPages; i++) {
-        const sig = sigByPage[i];
-        if (!sig || !sigDataURL) continue;
-        const pdfjsPage = await pdfjsDoc.getPage(i);
-        const vpLow = pdfjsPage.getViewport({ scale: 1.4 });
-        const targetPage = pages[i - 1];
-        const target = targetPage.getSize();
-        const sx = target.width / vpLow.width;
-        const sy = target.height / vpLow.height;
-        const sigBlob = await (await fetch(sigDataURL)).blob();
-        const sigImg = await pdf.embedPng(await sigBlob.arrayBuffer());
-        const sigW = sig.w * sx;
-        const sigH = (sigImg.height / sigImg.width) * sigW;
-        targetPage.drawImage(sigImg, {
-          x: sig.x * sx,
-          y: target.height - (sig.y * sy) - sigH,
-          width: sigW,
-          height: sigH,
-        });
+      for (const [num, sig] of Object.entries(sigByPage)) {
+        const page = pages[num - 1];
+        if (!page) continue;
+        // pdf.js viewports account for page rotation and crop box; use one to map fractions to PDF points.
+        const vp = (await pdfjsDoc.getPage(+num)).getViewport({ scale: 1 });
+        const w = sig.w * vp.width;
+        const h = w / (sigImg.width / sigImg.height);
+        const [px, py] = vp.convertToPdfPoint(sig.x * vp.width, sig.y * vp.height + h);
+        page.drawImage(sigImg, { x: px, y: py, width: w, height: h });
       }
       const bytes = await pdf.save();
       download(new Blob([bytes], { type: 'application/pdf' }), pdfFile.name.replace(/\.pdf$/i, '') + '_signed.pdf');
@@ -1501,7 +1650,8 @@ function renderPdfSign(root, toolId) {
       analytics.trackToolDownload(toolId);
       toast('Signed PDF saved', 'success');
     } catch (err) {
-      console.error(err); analytics.trackError(toolId, err); toast('Signing failed', 'error');
+      console.error(err); analytics.trackError(toolId, err);
+      toast(/encrypted/i.test(err.message) ? 'This PDF is password-protected. Unlock it first.' : 'Signing failed', 'error', 6000);
     }
     btn.disabled = false;
     btn.innerHTML = icon('download', 14) + ' Export signed PDF';

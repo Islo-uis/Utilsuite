@@ -5,8 +5,31 @@ export function toast(msg, type = 'info', ms = 3200) {
   const el = document.createElement('div');
   el.className = 'toast' + (type === 'error' ? ' err' : type === 'success' ? ' ok' : '');
   el.textContent = msg;
-  $('#toasts').appendChild(el);
-  setTimeout(() => el.remove(), ms);
+  el.setAttribute('role', type === 'error' ? 'alert' : 'status');
+  el.title = 'Click to dismiss';
+  el.addEventListener('click', () => el.remove());
+  ($('#toasts') || document.body).appendChild(el);
+  setTimeout(() => el.remove(), type === 'error' ? Math.max(ms, 5000) : ms);
+}
+
+// Copy text, with a fallback for browsers/contexts without the async Clipboard API.
+export async function copyText(text, msg = 'Copied', type = 'success') {
+  if (!text) { toast('Nothing to copy yet', 'error'); return false; }
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;opacity:0;pointer-events:none';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand && document.execCommand('copy');
+    ta.remove();
+    if (!ok) { toast('Copy failed. Select the text and copy it manually.', 'error'); return false; }
+  }
+  toast(msg, type);
+  return true;
 }
 
 export function fmtBytes(b) {
@@ -90,9 +113,15 @@ export function makeDropZone({ accept, multiple, onFiles, title, hint }) {
   el.className = 'drop-zone';
   el.tabIndex = 0;
   el.setAttribute('role', 'button');
+  // Phones and tablets can't drag files in, so speak to them in taps.
+  const touch = typeof matchMedia === 'function' && matchMedia('(hover: none) and (pointer: coarse)').matches;
+  const shownTitle = touch ? String(title).replace(/^Drop (an? )?/i, 'Tap to choose $1') : title;
+  el.setAttribute('aria-label', shownTitle + '. ' + hint);
   el.innerHTML = icon('upload', 40)
-    + '<div class="dz-title">' + title + '</div>'
+    + '<div class="dz-title">' + shownTitle + '</div>'
     + '<div class="dz-hint">' + hint + '</div>'
+    + '<span class="dz-btn">' + (multiple ? 'Choose files' : 'Choose file') + '</span>'
+    + (touch ? '' : '<div class="dz-or">or drag and drop ' + (multiple ? 'them' : 'it') + ' here</div>')
     + '<input type="file" class="hidden" ' + (multiple ? 'multiple' : '') + ' accept="' + accept + '" />';
   const input = el.querySelector('input');
   el.addEventListener('click', () => input.click());
@@ -114,12 +143,15 @@ export function makeDropZone({ accept, multiple, onFiles, title, hint }) {
 
 export function matchesAccept(file, accept) {
   if (!accept) return true;
+  const name = file.name.toLowerCase();
+  const type = (file.type || '').toLowerCase();
   return accept.split(',').some((rule) => {
-    rule = rule.trim();
-    if (rule === 'image/*') return file.type.startsWith('image/');
-    if (rule === 'video/*') return file.type.startsWith('video/');
-    if (rule === 'application/pdf') return file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
-    return file.type === rule;
+    rule = rule.trim().toLowerCase();
+    if (!rule) return false;
+    if (rule.startsWith('.')) return name.endsWith(rule);           // extension, e.g. .docx
+    if (rule.endsWith('/*')) return type.startsWith(rule.slice(0, -1)); // wildcard, e.g. image/*
+    if (rule === 'application/pdf' && name.endsWith('.pdf')) return true;
+    return type === rule;
   });
 }
 
